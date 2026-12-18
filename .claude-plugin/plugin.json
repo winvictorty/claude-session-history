@@ -1,0 +1,8 @@
+{
+  "name": "session-history",
+  "version": "0.1.0",
+  "description": "A docked pane listing this project's saved Claude Code conversations; click one to resume it without leaving the terminal.",
+  "author": { "name": "wbchen" },
+  "license": "MIT",
+  "icon": "./.claude-plugin/icon.png"
+}

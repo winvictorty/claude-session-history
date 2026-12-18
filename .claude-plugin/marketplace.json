@@ -1,0 +1,17 @@
+{
+  "name": "session-history",
+  "owner": {
+    "name": "wbchen"
+  },
+  "plugins": [
+    {
+      "name": "session-history",
+      "source": "./",
+      "description": "A docked pane listing this project's saved Claude Code conversations; click one to resume it."
+    }
+  ],
+  "metadata": {
+    "description": "Claude Code plugins by wbchen: a conversation history pane for the terminal."
+  },
+  "description": "Claude Code plugins by wbchen: a conversation history pane for the terminal."
+}
