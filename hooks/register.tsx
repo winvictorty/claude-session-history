@@ -165,11 +165,25 @@ function fail($: EngineInterface, id: string, reason: string): void {
   $.ui.invalidate('ui.render')
 }
 
+/** The engine restores the model a resumed conversation ran with; keep the one in use instead. */
+async function keepModel($: EngineInterface, model: string): Promise<void> {
+  if (model === '') return
+  try {
+    if ((await $.session.model()) === model) return
+  } catch {}
+  try {
+    await $.command.run({ command: 'model', args: model })
+  } catch (error) {
+    $.ui.toast(`会话已切换，但模型没能切回 ${model}：${messageOf(error)}`)
+  }
+}
+
 async function openSession($: EngineInterface, id: string): Promise<void> {
   if (id === currentId) {
     $.ui.toast('已经是当前会话')
     return
   }
+  const model = await $.session.model().catch(() => '')
   let result: Awaited<ReturnType<EngineInterface['session']['load']>>
   try {
     result = await $.session.load({ id })
@@ -184,6 +198,7 @@ async function openSession($: EngineInterface, id: string): Promise<void> {
   // The swap has happened: whatever fails below is not a failed switch.
   lastError = ''
   await refresh($).catch(() => undefined)
+  await keepModel($, model)
   $.ui.toast('已切换会话')
 }
 

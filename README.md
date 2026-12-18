@@ -11,6 +11,7 @@ A Claude Code plugin that keeps your project's past conversations one click away
 - Titles come from `/rename`, then Claude's automatic title, then the first prompt.
 - The list refreshes after every turn and every 20 seconds while the pane is open, and has a refresh button.
 - A failed switch shows its reason in the pane and writes it to the transcript.
+- The model in use is kept across a switch: the engine restores the model a resumed conversation ran with, and the pane switches it back afterwards.
 
 ## Install
 
