@@ -9,7 +9,6 @@ const TAIL_BYTES = 64 * 1024
 const REFRESH_MS = 20_000
 const SESSION_FILE = /^[0-9a-fA-F-]{36}\.jsonl$/
 const TRASH_FILE = /^([0-9a-fA-F-]{36})\.(\d+)\.jsonl$/
-const SEARCH_LIMIT = 50
 
 type Entry = {
   id: string
@@ -17,7 +16,6 @@ type Entry = {
   mtimeMs: number
   slug: string
   path: string
-  cwd: string
 }
 
 type Trashed = {
@@ -30,20 +28,16 @@ type Trashed = {
 }
 
 type Meta = { title: string; cwd: string }
-type View = 'list' | 'trash' | 'search'
+type View = 'list' | 'trash'
 
 let view: View = 'list'
 let entries: Entry[] = []
-let results: Entry[] = []
 let trashed: Trashed[] = []
-let query = ''
 let currentId = ''
-let currentSlug = ''
 let projectsRoot = ''
 let trashRoot = ''
 let isBusy = false
 let switchingTo = ''
-let isSearchFocused = false
 let lastError = ''
 const metaCache = new Map<string, Meta>()
 
@@ -183,7 +177,6 @@ async function readProject($: EngineInterface, folder: string, slug: string): Pr
       mtimeMs: file.mtimeMs,
       slug,
       path,
-      cwd: meta.cwd,
     })
   }
   found.sort((left, right) => right.mtimeMs - left.mtimeMs)
@@ -206,69 +199,12 @@ async function refresh($: EngineInterface): Promise<void> {
     trashRoot = projectsRoot === '' ? '' : join(folderOf(projectsRoot), 'session-history-trash')
     if (transcriptPath === '') {
       entries = []
-      currentSlug = ''
     } else {
-      currentSlug = baseOf(folderOf(transcriptPath))
-      entries = pinCurrent(await readProject($, folderOf(transcriptPath), currentSlug), currentId)
+      entries = pinCurrent(await readProject($, folderOf(transcriptPath), baseOf(folderOf(transcriptPath))), currentId)
     }
     lastError = ''
   } catch (error) {
     lastError = messageOf(error)
-  } finally {
-    isBusy = false
-    $.ui.invalidate('ui.render')
-  }
-}
-
-async function searchAll($: EngineInterface, text: string): Promise<Entry[]> {
-  const needle = text.toLowerCase()
-  const found: Entry[] = []
-  const projects = await $.fs.list(projectsRoot)
-  for (const project of projects) {
-    if (project.kind !== 'dir' || project.name.startsWith('.')) continue
-    const folder = join(projectsRoot, project.name)
-    let files
-    try {
-      files = await $.fs.list(folder)
-    } catch {
-      continue
-    }
-    for (const file of files) {
-      if (file.kind !== 'file' || !SESSION_FILE.test(file.name)) continue
-      const path = join(folder, file.name)
-      const meta = await metaOf($, path, file.size, file.mtimeMs)
-      if (!meta.title.toLowerCase().includes(needle)) continue
-      found.push({
-        id: file.name.slice(0, -'.jsonl'.length),
-        title: meta.title,
-        mtimeMs: file.mtimeMs,
-        slug: project.name,
-        path,
-        cwd: meta.cwd,
-      })
-    }
-  }
-  found.sort((left, right) => right.mtimeMs - left.mtimeMs)
-  return found.slice(0, SEARCH_LIMIT)
-}
-
-async function runSearch($: EngineInterface, text: string): Promise<void> {
-  query = text
-  const needle = text.trim()
-  if (needle === '') {
-    view = 'list'
-    await refresh($)
-    return
-  }
-  if (isBusy) return
-  isBusy = true
-  try {
-    if (projectsRoot === '') projectsRoot = await projectsRootOf($)
-    results = await searchAll($, needle)
-    view = 'search'
-    lastError = ''
-  } catch (error) {
-    lastError = `搜索失败：${messageOf(error)}`
   } finally {
     isBusy = false
     $.ui.invalidate('ui.render')
@@ -333,8 +269,6 @@ async function loadTrash($: EngineInterface): Promise<void> {
 async function refreshCurrentView($: EngineInterface): Promise<void> {
   if (view === 'trash') {
     await loadTrash($)
-  } else if (view === 'search') {
-    await runSearch($, query)
   } else {
     await refresh($)
   }
@@ -465,54 +399,13 @@ async function openSession($: EngineInterface, id: string): Promise<void> {
   $.ui.toast('已切换会话')
 }
 
-/** Only this project's sessions can be loaded in place; another one opens in its own terminal. */
-async function openEntry($: EngineInterface, entry: Entry): Promise<void> {
-  if (entry.id === currentId) {
-    $.ui.toast('已经是当前会话')
-    return
-  }
-  if (entry.slug === currentSlug) {
-    await openSession($, entry.id)
-    return
-  }
-  if (entry.cwd === '' || entry.cwd.includes('\n')) {
-    $.ui.toast('这个会话没有记录工作目录，无法打开')
-    return
-  }
-  try {
-    const { scratchpadDir } = await $.session.info()
-    const dir = scratchpadDir ?? trashRoot
-    if (dir === '') throw new Error('没有可写的目录')
-    await $.process.run(['mkdir', '-p', dir])
-    const script = join(dir, `session-history-${entry.id}.command`)
-    const cwd = entry.cwd.replace(/'/g, `'\\''`)
-    await $.fs.write(script, `#!/bin/zsh\ncd -- '${cwd}'\nexec claude --resume ${entry.id}\n`)
-    await $.process.run(['chmod', '+x', script])
-    const opened = await $.process.run(['open', '-a', 'iTerm', script])
-    if (opened.exitCode !== 0) {
-      await $.process.run(['open', '-a', 'Terminal', script])
-    }
-    $.ui.toast('已在新终端窗口打开')
-  } catch (error) {
-    $.ui.toast(`打开失败：${messageOf(error)}`)
-  }
-}
-
-/** The search field kept the ring only while the person was in it. */
-function leaveSearch($: EngineInterface): void {
-  if (!isSearchFocused) return
-  isSearchFocused = false
-  $.ui.invalidate('ui.render')
-}
-
 export const register: Register = on => {
   let timer: { cancel: () => void } | undefined
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: COMMAND,
-      description: '历史对话：列出、搜索、删除并切换会话',
-      argumentHint: '[搜索词]',
+      description: '历史对话：列出、删除并切换本项目的会话',
     })
     await refresh($)
     void $.ui.open({ id: PANE, title: '历史对话', columns: 42 }).catch(() => undefined)
@@ -528,49 +421,24 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    leaveSearch($)
     if (e.agentId === undefined && view === 'list') await refresh($)
     return next(e)
   })
 
-  on('command.run', { command: COMMAND }, async ($, e) => {
-    const text = (e.args ?? '').trim()
-    if (text !== '') {
-      await runSearch($, text)
-    } else {
-      view = 'list'
-      query = ''
-      await refresh($)
-    }
+  on('command.run', { command: COMMAND }, async $ => {
+    view = 'list'
+    await refresh($)
     const opened = await $.ui.open({ id: PANE, title: '历史对话', columns: 42 }).catch(() => undefined)
     if (opened === undefined || !opened.isPlaced) {
       return { text: '历史对话面板没能打开；终端太窄时它会排在输入框上方。' }
     }
-    if (text !== '') return { text: `搜索「${text}」：${results.length} 个结果。` }
     return { text: '历史对话已打开：点击列表中的会话即可切换。' }
   })
 
-  // While the search field holds the ring its own hint is noise: the person is already there.
-  // A key at the prompt means they left it, and an empty field shows its hint again.
-  on('ui.focus', { component: 'Pane', requestId: PANE }, ($, e, next) => {
-    const focused = e.element === 'search'
-    if (focused !== isSearchFocused) {
-      isSearchFocused = focused
-      $.ui.invalidate('ui.render')
-    }
-    return next(e)
-  })
-
-  on('ui.key', { component: 'Prompt' }, ($, e, next) => {
-    leaveSearch($)
-    return next(e)
-  })
-
-
   on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => {
-    const { Box, Button, Input, Text } = $.ui.resolve(e)
-    const list = view === 'trash' ? [] : view === 'search' ? results : entries
-    const title = view === 'trash' ? '回收站' : view === 'search' ? '搜索结果' : '历史对话'
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const list = view === 'trash' ? [] : entries
+    const title = view === 'trash' ? '回收站' : '历史对话'
 
     return (
       <Box flexDirection="column">
@@ -591,14 +459,13 @@ export const register: Register = on => {
                 回收站{'  '}
               </Button>
             )}
-            {(view === 'search' || view === 'trash') && (
+            {view === 'trash' && (
               <Button
                 key="back"
                 plain
                 dimColor
                 onPress={() => {
                   view = 'list'
-                  query = ''
                   void refresh($)
                 }}
               >
@@ -617,28 +484,13 @@ export const register: Register = on => {
             </Button>
           </Box>
         </Box>
-        {view !== 'trash' && (
-          <Input
-            key="search"
-            placeholder={isSearchFocused ? undefined : '搜索所有项目里的对话标题'}
-            submitLabel={isSearchFocused ? ' ' : '搜索'}
-            value={query}
-            onInput={value => {
-              query = value
-            }}
-            onSubmit={value => {
-              void runSearch($, value)
-            }}
-          />
-        )}
         {lastError !== '' && <Text color="red">{lastError}</Text>}
-        {view !== 'trash' && list.length === 0 && (
-          <Text dimColor>{isBusy ? '读取中…' : view === 'search' ? '没有匹配的对话' : '暂无历史会话'}</Text>
+        {view === 'list' && list.length === 0 && (
+          <Text dimColor>{isBusy ? '读取中…' : '暂无历史会话'}</Text>
         )}
-        {view !== 'trash' &&
+        {view === 'list' &&
           list.map(entry => {
             const isCurrent = entry.id === currentId
-            const project = view === 'search' && entry.slug !== currentSlug ? baseOf(entry.cwd) : ''
             return (
               <Box key={entry.id} flexDirection="row" justifyContent="space-between">
                 <Box flexGrow={1}>
@@ -646,7 +498,7 @@ export const register: Register = on => {
                     key={`open-${entry.id}`}
                     plain
                     onPress={() => {
-                      void openEntry($, entry)
+                      void openSession($, entry.id)
                     }}
                   >
                     <Text
@@ -658,7 +510,6 @@ export const register: Register = on => {
                       {isCurrent ? '▸ ' : '  '}
                       {entry.title === '' ? '（无标题）' : entry.title}
                       {entry.id === switchingTo ? '  切换中…' : ''}
-                      {project === '' ? '' : `  · ${project}`}
                     </Text>
                   </Button>
                 </Box>
