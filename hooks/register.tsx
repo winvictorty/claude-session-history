@@ -43,6 +43,7 @@ let projectsRoot = ''
 let trashRoot = ''
 let isBusy = false
 let switchingTo = ''
+let isSearchFocused = false
 let lastError = ''
 const metaCache = new Map<string, Meta>()
 
@@ -541,6 +542,16 @@ export const register: Register = on => {
     return { text: '历史对话已打开：点击列表中的会话即可切换。' }
   })
 
+  // While the search field holds the ring its own hint is noise: the person is already there.
+  on('ui.focus', { component: 'Pane', requestId: PANE }, ($, e, next) => {
+    const focused = e.element === 'search'
+    if (focused !== isSearchFocused) {
+      isSearchFocused = focused
+      $.ui.invalidate('ui.render')
+    }
+    return next(e)
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => {
     const { Box, Button, Input, Text } = $.ui.resolve(e)
     const list = view === 'trash' ? [] : view === 'search' ? results : entries
@@ -594,8 +605,8 @@ export const register: Register = on => {
         {view !== 'trash' && (
           <Input
             key="search"
-            placeholder="搜索所有项目里的对话标题，回车"
-            submitLabel="搜索"
+            placeholder={isSearchFocused ? undefined : '搜索所有项目里的对话标题'}
+            submitLabel={isSearchFocused ? ' ' : '搜索'}
             value={query}
             onInput={value => {
               query = value
