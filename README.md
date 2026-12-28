@@ -10,6 +10,8 @@ A Claude Code plugin that keeps your project's past conversations one click away
 - The running conversation is pinned to the top and highlighted; the rest are ordered by last change.
 - Titles come from `/rename`, then Claude's automatic title, then the first prompt.
 - The list refreshes after every turn and every 20 seconds while the pane is open, and has a refresh button.
+- Search every project's conversation titles from the box at the top: press Enter to search, clear it to return to this project's list. A result from another project opens in a new terminal window (`cd` to its directory and `claude --resume`), because the engine only swaps conversations within the current project.
+- Delete a conversation with the `×` at the end of its row. It moves to a recycle bin (`~/.claude/session-history-trash/`) together with its sidecar files; the running conversation cannot be deleted. The bin lists every project's deletions, with restore and permanent delete.
 - A failed switch shows its reason in the pane and writes it to the transcript.
 - The model in use is kept across a switch: the engine restores the model a resumed conversation ran with, and the pane switches it back afterwards.
 
