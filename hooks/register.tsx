@@ -42,6 +42,7 @@ let currentSlug = ''
 let projectsRoot = ''
 let trashRoot = ''
 let isBusy = false
+let switchingTo = ''
 let lastError = ''
 const metaCache = new Map<string, Meta>()
 
@@ -437,22 +438,29 @@ async function openSession($: EngineInterface, id: string): Promise<void> {
     $.ui.toast('已经是当前会话')
     return
   }
+  // Show the press landing before the engine's swap, which is the slow part.
+  switchingTo = id
+  $.ui.invalidate('ui.render')
   const model = await $.session.model().catch(() => '')
   let result: Awaited<ReturnType<EngineInterface['session']['load']>>
   try {
     result = await $.session.load({ id })
   } catch (error) {
+    switchingTo = ''
     fail($, id, messageOf(error))
     return
+  } finally {
+    switchingTo = ''
+    $.ui.invalidate('ui.render')
   }
   if (result.skip !== undefined) {
     fail($, id, result.skip)
     return
   }
-  // The swap has happened: whatever fails below is not a failed switch.
+  // The swap has happened: whatever fails below is not a failed switch, and none of it blocks the press.
   lastError = ''
-  await refresh($).catch(() => undefined)
-  await keepModel($, model)
+  void refresh($).catch(() => undefined)
+  void keepModel($, model)
   $.ui.toast('已切换会话')
 }
 
@@ -623,6 +631,7 @@ export const register: Register = on => {
                     >
                       {isCurrent ? '▸ ' : '  '}
                       {entry.title === '' ? '（无标题）' : entry.title}
+                      {entry.id === switchingTo ? '  切换中…' : ''}
                       {project === '' ? '' : `  · ${project}`}
                     </Text>
                   </Button>
