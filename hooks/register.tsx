@@ -498,6 +498,13 @@ async function openEntry($: EngineInterface, entry: Entry): Promise<void> {
   }
 }
 
+/** The search field kept the ring only while the person was in it. */
+function leaveSearch($: EngineInterface): void {
+  if (!isSearchFocused) return
+  isSearchFocused = false
+  $.ui.invalidate('ui.render')
+}
+
 export const register: Register = on => {
   let timer: { cancel: () => void } | undefined
 
@@ -521,6 +528,7 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    leaveSearch($)
     if (e.agentId === undefined && view === 'list') await refresh($)
     return next(e)
   })
@@ -543,6 +551,7 @@ export const register: Register = on => {
   })
 
   // While the search field holds the ring its own hint is noise: the person is already there.
+  // A key at the prompt means they left it, and an empty field shows its hint again.
   on('ui.focus', { component: 'Pane', requestId: PANE }, ($, e, next) => {
     const focused = e.element === 'search'
     if (focused !== isSearchFocused) {
@@ -551,6 +560,12 @@ export const register: Register = on => {
     }
     return next(e)
   })
+
+  on('ui.key', { component: 'Prompt' }, ($, e, next) => {
+    leaveSearch($)
+    return next(e)
+  })
+
 
   on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => {
     const { Box, Button, Input, Text } = $.ui.resolve(e)
