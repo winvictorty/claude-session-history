@@ -1,6 +1,6 @@
 {
   "name": "session-history",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "A docked pane listing this project's saved Claude Code conversations; click one to resume it without leaving the terminal.",
   "author": {
     "name": "winvictorty"
