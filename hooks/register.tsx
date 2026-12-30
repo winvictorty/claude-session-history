@@ -1,4 +1,16 @@
 import type { EngineInterface, Register } from 'claude-code'
+import {
+  baseOf,
+  displayTitle,
+  folderOf,
+  join,
+  scanTranscript,
+  type Entry,
+  type Found,
+  type Meta,
+  type Trashed,
+  type View,
+} from './domain'
 
 const PANE = 'session-history'
 const COMMAND = 'session-history'
@@ -9,26 +21,6 @@ const TAIL_BYTES = 64 * 1024
 const REFRESH_MS = 20_000
 const SESSION_FILE = /^[0-9a-fA-F-]{36}\.jsonl$/
 const TRASH_FILE = /^([0-9a-fA-F-]{36})\.(\d+)\.jsonl$/
-
-type Entry = {
-  id: string
-  title: string
-  mtimeMs: number
-  slug: string
-  path: string
-}
-
-type Trashed = {
-  id: string
-  title: string
-  slug: string
-  cwd: string
-  path: string
-  deletedAt: number
-}
-
-type Meta = { title: string; cwd: string }
-type View = 'list' | 'trash'
 
 let view: View = 'list'
 let entries: Entry[] = []
@@ -41,107 +33,20 @@ let switchingTo = ''
 let lastError = ''
 const metaCache = new Map<string, Meta>()
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function separatorOf(path: string): string {
-  return path.includes('\\') && !path.includes('/') ? '\\' : '/'
-}
-
-function folderOf(path: string): string {
-  const separator = separatorOf(path)
-  const at = path.lastIndexOf(separator)
-  return at <= 0 ? path : path.slice(0, at)
-}
-
-function baseOf(path: string): string {
-  const separator = separatorOf(path)
-  const at = path.lastIndexOf(separator)
-  return at < 0 ? path : path.slice(at + 1)
-}
-
-function join(first: string, ...rest: string[]): string {
-  const separator = separatorOf(first)
-  return [first.replace(/[\\/]$/, ''), ...rest].join(separator)
-}
-
-function userText(content: unknown): string | undefined {
-  if (typeof content === 'string') {
-    return content
-  }
-  if (!Array.isArray(content)) {
-    return undefined
-  }
-  if (content.some(block => isRecord(block) && block.type === 'tool_result')) {
-    return undefined
-  }
-  for (const block of content) {
-    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
-      return block.text
-    }
-  }
-  return undefined
-}
-
-type Found = { custom: string; ai: string; prompt: string; cwd: string }
-
-function clean(value: string): string {
-  return value.replace(/\s+/g, ' ').trim()
-}
-
-/** Scans transcript lines; the last custom/ai title wins, the first prompt wins. */
-function scan(text: string, found: Found): void {
-  for (const line of text.split('\n')) {
-    if (line === '') continue
-    let row: unknown
-    try {
-      row = JSON.parse(line)
-    } catch {
-      continue
-    }
-    if (!isRecord(row)) continue
-    if (found.cwd === '' && typeof row.cwd === 'string') {
-      found.cwd = row.cwd
-    }
-    if (row.type === 'custom-title' && typeof row.customTitle === 'string') {
-      const value = clean(row.customTitle)
-      if (value !== '') found.custom = value
-      continue
-    }
-    if (row.type === 'ai-title' && typeof row.aiTitle === 'string') {
-      const value = clean(row.aiTitle)
-      if (value !== '') found.ai = value
-      continue
-    }
-    if (found.prompt !== '') continue
-    if (row.type !== 'user' || row.isSidechain === true || row.isMeta === true || row.isCompactSummary === true) {
-      continue
-    }
-    const message = row.message
-    if (!isRecord(message) || message.role !== 'user') continue
-    const text = userText(message.content)
-    if (text === undefined) continue
-    const value = clean(text)
-    if (value === '' || value.startsWith('<')) continue
-    found.prompt = value
-  }
-}
-
 async function readMeta($: EngineInterface, path: string, size: number): Promise<Meta> {
   const found: Found = { custom: '', ai: '', prompt: '', cwd: '' }
-  scan(await $.fs.read(path, { length: HEAD_BYTES }), found)
+  scanTranscript(await $.fs.read(path, { length: HEAD_BYTES }), found)
   if (size > HEAD_BYTES) {
     const offset = Math.max(HEAD_BYTES, size - TAIL_BYTES)
     const tail = await $.fs.read(path, { offset, length: size - offset })
     // The first line of a tail read is cut mid-row: drop it.
-    scan(tail.slice(tail.indexOf('\n') + 1), found)
+    scanTranscript(tail.slice(tail.indexOf('\n') + 1), found)
   }
-  return { title: (found.custom || found.ai || found.prompt).slice(0, 160), cwd: found.cwd }
+  return { title: displayTitle({ title: found.custom || found.ai || found.prompt, cwd: found.cwd }), cwd: found.cwd }
 }
 
 /** Titles change with the transcript, so its mtime is the cache key. */
