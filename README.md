@@ -28,9 +28,19 @@ The pane opens by itself when a session starts. If it does not appear (for examp
 
 ## Notes
 
-- Terminal only. The pane is docked by Claude Code beside the conversation, which in the fullscreen layout is the right side; a plugin cannot choose the side.
-- It reads transcripts under `~/.claude/projects/<project>/` and never writes to them or sends them anywhere.
+- Terminal only. The pane is docked by Claude Code beside the conversation, which in the fullscreen layout is the right side; a plugin cannot choose the side. On other surfaces (desktop, VS Code) or in hosted/remote sessions there is no local transcript to switch into, so the pane lists nothing and shows the reason instead of offering a broken switch.
+- It reads transcripts under `~/.claude/projects/<project>/` and never modifies their contents or sends them anywhere. Deleting a conversation only moves its files to the recycle bin.
 - Switching is refused while a turn is running or a dialog is open; the pane tells you why.
+
+## Develop
+
+```sh
+claude plugin test .        # runs hooks/*.test.ts
+claude plugin validate .    # type-checks and reports engine refusals
+tsc -p .                    # after the mod has loaded once (.claude-plugin/types/ is generated)
+```
+
+CI (`.github/workflows/ci.yml`) runs the tests and validation on every push and pull request.
 
 ## License
 

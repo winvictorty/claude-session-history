@@ -1,276 +1,114 @@
 import type { EngineInterface, Register } from 'claude-code'
+import { baseOf, type Entry, type Trashed } from './domain'
+import { type FsAdapter } from './repository'
+import { canLoadSession, capabilitiesMessage, createSessionAdapter } from './session-adapter'
+import { createStore, type ActionResult, type Store } from './store'
 
 const PANE = 'session-history'
 const COMMAND = 'session-history'
-// `ai-title` rows are written near the top of a transcript, `custom-title`
-// (/rename) and the newest `ai-title` can land anywhere, so read both ends.
-const HEAD_BYTES = 256 * 1024
-const TAIL_BYTES = 64 * 1024
 const REFRESH_MS = 20_000
-const SESSION_FILE = /^[0-9a-fA-F-]{36}\.jsonl$/
-const TRASH_FILE = /^([0-9a-fA-F-]{36})\.(\d+)\.jsonl$/
 
-type Entry = {
-  id: string
-  title: string
-  mtimeMs: number
-  slug: string
-  path: string
-}
-
-type Trashed = {
-  id: string
-  title: string
-  slug: string
-  cwd: string
-  path: string
-  deletedAt: number
-}
-
-type Meta = { title: string; cwd: string }
-type View = 'list' | 'trash'
-
-let view: View = 'list'
-let entries: Entry[] = []
-let trashed: Trashed[] = []
-let currentId = ''
-let projectsRoot = ''
-let trashRoot = ''
-let isBusy = false
-let switchingTo = ''
-let lastError = ''
-const metaCache = new Map<string, Meta>()
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-function separatorOf(path: string): string {
-  return path.includes('\\') && !path.includes('/') ? '\\' : '/'
-}
-
-function folderOf(path: string): string {
-  const separator = separatorOf(path)
-  const at = path.lastIndexOf(separator)
-  return at <= 0 ? path : path.slice(0, at)
-}
-
-function baseOf(path: string): string {
-  const separator = separatorOf(path)
-  const at = path.lastIndexOf(separator)
-  return at < 0 ? path : path.slice(at + 1)
-}
-
-function join(first: string, ...rest: string[]): string {
-  const separator = separatorOf(first)
-  return [first.replace(/[\\/]$/, ''), ...rest].join(separator)
-}
-
-function userText(content: unknown): string | undefined {
-  if (typeof content === 'string') {
-    return content
-  }
-  if (!Array.isArray(content)) {
-    return undefined
-  }
-  if (content.some(block => isRecord(block) && block.type === 'tool_result')) {
-    return undefined
-  }
-  for (const block of content) {
-    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
-      return block.text
+/**
+ * The argv arrays for directory operations `$.fs` cannot express (it moves and
+ * removes only regular files). Windows has no `mkdir -p`/`mv`/`rm`; its
+ * equivalents live in `cmd.exe`, so the commands differ per platform.
+ */
+export function dirCommands(platform: string): {
+  ensureDir: (path: string) => string[]
+  moveTree: (src: string, dst: string) => string[]
+  removeTree: (path: string) => string[]
+} {
+  if (platform === 'windows') {
+    return {
+      ensureDir: path => ['cmd', '/d', '/c', 'mkdir', path],
+      moveTree: (src, dst) => ['cmd', '/d', '/c', 'move', '/y', src, dst],
+      removeTree: path => ['cmd', '/d', '/c', 'rmdir', '/s', '/q', path],
     }
   }
-  return undefined
+  return {
+    ensureDir: path => ['mkdir', '-p', path],
+    moveTree: (src, dst) => ['mv', src, dst],
+    removeTree: path => ['rm', '-rf', path],
+  }
 }
 
-type Found = { custom: string; ai: string; prompt: string; cwd: string }
-
-function clean(value: string): string {
-  return value.replace(/\s+/g, ' ').trim()
-}
-
-/** Scans transcript lines; the last custom/ai title wins, the first prompt wins. */
-function scan(text: string, found: Found): void {
-  for (const line of text.split('\n')) {
-    if (line === '') continue
-    let row: unknown
+/**
+ * Binds the repository's narrow filesystem surface to the engine. `$.fs`
+ * moves/removes only regular files, so directory moves and recursive removal
+ * (session sidecars) fall back to `$.process.run` with the right commands for
+ * the platform, resolved lazily from `$.session.info()`.
+ */
+function makeFsAdapter($: EngineInterface): FsAdapter {
+  let platform: string | undefined
+  const platformOf = async (): Promise<string> => {
+    if (platform !== undefined) return platform
     try {
-      row = JSON.parse(line)
+      platform = (await $.session.info()).platform ?? 'unknown'
     } catch {
-      continue
+      platform = 'unknown'
     }
-    if (!isRecord(row)) continue
-    if (found.cwd === '' && typeof row.cwd === 'string') {
-      found.cwd = row.cwd
-    }
-    if (row.type === 'custom-title' && typeof row.customTitle === 'string') {
-      const value = clean(row.customTitle)
-      if (value !== '') found.custom = value
-      continue
-    }
-    if (row.type === 'ai-title' && typeof row.aiTitle === 'string') {
-      const value = clean(row.aiTitle)
-      if (value !== '') found.ai = value
-      continue
-    }
-    if (found.prompt !== '') continue
-    if (row.type !== 'user' || row.isSidechain === true || row.isMeta === true || row.isCompactSummary === true) {
-      continue
-    }
-    const message = row.message
-    if (!isRecord(message) || message.role !== 'user') continue
-    const text = userText(message.content)
-    if (text === undefined) continue
-    const value = clean(text)
-    if (value === '' || value.startsWith('<')) continue
-    found.prompt = value
+    return platform
+  }
+  return {
+    list: path => $.fs.list(path),
+    read: (path, opts) => $.fs.read(path, opts ?? {}),
+    exists: path => $.fs.exists(path),
+    isSymlink: path => $.fs.stat(path).then(stat => stat.isLink).catch(() => false),
+    ensureDir: async path => {
+      await $.process.run(dirCommands(await platformOf()).ensureDir(path))
+    },
+    move: async (src, dst, opts) => {
+      if (opts?.noClobber) {
+        // Claim the destination atomically only while absent, then move over it.
+        const claim = await $.fs.write(dst, '', { ifVersion: 0 })
+        if (!claim.isSet) return false
+        try {
+          await $.fs.rename(src, dst)
+        } catch (error) {
+          await $.fs.remove(dst).catch(() => undefined)
+          throw error
+        }
+        return true
+      }
+      await $.fs.rename(src, dst)
+      return true
+    },
+    moveTree: async (src, dst) => {
+      await $.process.run(dirCommands(await platformOf()).moveTree(src, dst))
+    },
+    removeTree: async path => {
+      await $.process.run(dirCommands(await platformOf()).removeTree(path))
+    },
   }
 }
 
-async function readMeta($: EngineInterface, path: string, size: number): Promise<Meta> {
-  const found: Found = { custom: '', ai: '', prompt: '', cwd: '' }
-  scan(await $.fs.read(path, { length: HEAD_BYTES }), found)
-  if (size > HEAD_BYTES) {
-    const offset = Math.max(HEAD_BYTES, size - TAIL_BYTES)
-    const tail = await $.fs.read(path, { offset, length: size - offset })
-    // The first line of a tail read is cut mid-row: drop it.
-    scan(tail.slice(tail.indexOf('\n') + 1), found)
-  }
-  return { title: (found.custom || found.ai || found.prompt).slice(0, 160), cwd: found.cwd }
-}
+let store: Store | undefined
 
-/** Titles change with the transcript, so its mtime is the cache key. */
-async function metaOf($: EngineInterface, path: string, size: number, mtimeMs: number): Promise<Meta> {
-  const key = `${path}:${mtimeMs}`
-  const cached = metaCache.get(key)
-  if (cached !== undefined) return cached
-  let meta: Meta = { title: '', cwd: '' }
-  try {
-    meta = await readMeta($, path, size)
-  } catch {}
-  metaCache.set(key, meta)
-  return meta
-}
-
-async function projectsRootOf($: EngineInterface): Promise<string> {
-  const { transcriptPath } = await $.session.info()
-  if (transcriptPath !== '') return folderOf(folderOf(transcriptPath))
-  const home = await $.env.get('HOME').catch(() => undefined)
-  return home === undefined ? '' : join(home, '.claude', 'projects')
-}
-
-async function readProject($: EngineInterface, folder: string, slug: string): Promise<Entry[]> {
-  const files = await $.fs.list(folder)
-  const found: Entry[] = []
-  for (const file of files) {
-    if (file.kind !== 'file' || !SESSION_FILE.test(file.name)) continue
-    const path = join(folder, file.name)
-    const meta = await metaOf($, path, file.size, file.mtimeMs)
-    found.push({
-      id: file.name.slice(0, -'.jsonl'.length),
-      title: meta.title,
-      mtimeMs: file.mtimeMs,
-      slug,
-      path,
+/** Creates the store once per module load, from the first `$` it sees. */
+function getStore($: EngineInterface): Store {
+  if (store === undefined) {
+    store = createStore({
+      adapter: makeFsAdapter($),
+      session: createSessionAdapter($),
+      home: () => $.env.get('HOME').catch(() => undefined),
+      notify: () => $.ui.invalidate('ui.render'),
     })
   }
-  found.sort((left, right) => right.mtimeMs - left.mtimeMs)
-  return found
+  return store
 }
 
-/** The running conversation first, the rest by most recent change. */
-function pinCurrent(list: Entry[], id: string): Entry[] {
-  const current = list.find(entry => entry.id === id)
-  return current === undefined ? list : [current, ...list.filter(entry => entry.id !== id)]
-}
-
-async function refresh($: EngineInterface): Promise<void> {
-  if (isBusy) return
-  isBusy = true
+async function registerCommand($: EngineInterface): Promise<void> {
   try {
-    currentId = await $.session.id()
-    const { transcriptPath } = await $.session.info()
-    if (projectsRoot === '') projectsRoot = await projectsRootOf($)
-    trashRoot = projectsRoot === '' ? '' : join(folderOf(projectsRoot), 'session-history-trash')
-    if (transcriptPath === '') {
-      entries = []
-    } else {
-      entries = pinCurrent(await readProject($, folderOf(transcriptPath), baseOf(folderOf(transcriptPath))), currentId)
-    }
-    lastError = ''
+    await $.command.register({
+      name: COMMAND,
+      description: '历史对话：列出、删除并切换本项目的会话',
+    })
   } catch (error) {
-    lastError = messageOf(error)
-  } finally {
-    isBusy = false
-    $.ui.invalidate('ui.render')
-  }
-}
-
-async function readTrash($: EngineInterface): Promise<Trashed[]> {
-  const found: Trashed[] = []
-  if (trashRoot === '') return found
-  let slugs
-  try {
-    slugs = await $.fs.list(trashRoot)
-  } catch {
-    return found
-  }
-  for (const dir of slugs) {
-    if (dir.kind !== 'dir' || dir.name.startsWith('.')) continue
-    const folder = join(trashRoot, dir.name)
-    let files
-    try {
-      files = await $.fs.list(folder)
-    } catch {
-      continue
-    }
-    for (const file of files) {
-      if (file.kind !== 'file') continue
-      const match = TRASH_FILE.exec(file.name)
-      if (match === null) continue
-      const path = join(folder, file.name)
-      const meta = await metaOf($, path, file.size, file.mtimeMs)
-      found.push({
-        id: match[1] ?? '',
-        title: meta.title,
-        slug: dir.name,
-        cwd: meta.cwd,
-        path,
-        deletedAt: Number(match[2]),
-      })
-    }
-  }
-  found.sort((left, right) => right.deletedAt - left.deletedAt)
-  return found
-}
-
-async function loadTrash($: EngineInterface): Promise<void> {
-  if (isBusy) return
-  isBusy = true
-  try {
-    if (projectsRoot === '') projectsRoot = await projectsRootOf($)
-    trashRoot = projectsRoot === '' ? '' : join(folderOf(projectsRoot), 'session-history-trash')
-    trashed = await readTrash($)
-    view = 'trash'
-    lastError = ''
-  } catch (error) {
-    lastError = messageOf(error)
-  } finally {
-    isBusy = false
-    $.ui.invalidate('ui.render')
-  }
-}
-
-async function refreshCurrentView($: EngineInterface): Promise<void> {
-  if (view === 'trash') {
-    await loadTrash($)
-  } else {
-    await refresh($)
+    // Idempotent/non-fatal: a duplicate registration or a transient failure
+    // must not block session start — the pane auto-opens regardless.
+    $.ui.log(
+      `session-history: /${COMMAND} 注册失败：${error instanceof Error ? error.message : String(error)}`,
+    )
   }
 }
 
@@ -282,152 +120,71 @@ async function confirm($: EngineInterface, question: string, yes: string): Promi
   }
 }
 
-async function trashSession($: EngineInterface, entry: Entry): Promise<void> {
-  if (entry.id === currentId) {
-    $.ui.toast('不能删除当前会话')
-    return
+function toast($: EngineInterface, result: ActionResult): void {
+  if (result.status === 'done' || result.status === 'blocked') $.ui.toast(result.message)
+}
+
+async function openHandler($: EngineInterface, store: Store, id: string): Promise<void> {
+  const result = await store.openSession(id)
+  if (result.status === 'blocked' && result.message.startsWith('切换失败')) {
+    $.ui.log(`session-history: 切换到 ${id} 失败：${result.message.slice('切换失败：'.length)}`)
   }
-  if (trashRoot === '') {
-    $.ui.toast('找不到回收站位置')
-    return
-  }
+  toast($, result)
+}
+
+async function trashHandler($: EngineInterface, store: Store, entry: Entry): Promise<void> {
   const name = entry.title === '' ? '（无标题）' : entry.title
   if (!(await confirm($, `删除「${name}」？移到回收站，可恢复。`, '删除'))) return
-  try {
-    const folder = join(trashRoot, entry.slug)
-    await $.process.run(['mkdir', '-p', folder])
-    const stamp = Date.now()
-    await $.process.run(['mv', entry.path, join(folder, `${entry.id}.${stamp}.jsonl`)])
-    const sidecar = join(folderOf(entry.path), entry.id)
-    if (await $.fs.exists(sidecar).catch(() => false)) {
-      await $.process.run(['mv', sidecar, join(folder, `${entry.id}.${stamp}`)])
-    }
-    $.ui.toast('已移到回收站')
-    await refreshCurrentView($)
-  } catch (error) {
-    $.ui.toast(`删除失败：${messageOf(error)}`)
-  }
+  toast($, await store.trashSession(entry))
 }
 
-async function restoreTrashed($: EngineInterface, item: Trashed): Promise<void> {
-  if (projectsRoot === '') return
-  try {
-    const folder = join(projectsRoot, item.slug)
-    const target = join(folder, `${item.id}.jsonl`)
-    if (await $.fs.exists(target).catch(() => false)) {
-      $.ui.toast('同名会话已经存在，恢复会覆盖它')
-      return
-    }
-    await $.process.run(['mkdir', '-p', folder])
-    await $.process.run(['mv', item.path, target])
-    const sidecar = join(trashRoot, item.slug, `${item.id}.${item.deletedAt}`)
-    if (await $.fs.exists(sidecar).catch(() => false)) {
-      await $.process.run(['mv', sidecar, join(folder, item.id)])
-    }
-    $.ui.toast('已恢复')
-    await loadTrash($)
-  } catch (error) {
-    $.ui.toast(`恢复失败：${messageOf(error)}`)
-  }
+async function restoreHandler($: EngineInterface, store: Store, item: Trashed): Promise<void> {
+  toast($, await store.restoreTrashed(item))
 }
 
-async function purgeTrashed($: EngineInterface, item: Trashed): Promise<void> {
+async function purgeHandler($: EngineInterface, store: Store, item: Trashed): Promise<void> {
   const name = item.title === '' ? '（无标题）' : item.title
   if (!(await confirm($, `彻底删除「${name}」？不可恢复。`, '彻底删除'))) return
-  try {
-    await $.process.run(['rm', '-rf', item.path])
-    const sidecar = join(trashRoot, item.slug, `${item.id}.${item.deletedAt}`)
-    if (await $.fs.exists(sidecar).catch(() => false)) {
-      await $.process.run(['rm', '-rf', sidecar])
-    }
-    $.ui.toast('已彻底删除')
-    await loadTrash($)
-  } catch (error) {
-    $.ui.toast(`删除失败：${messageOf(error)}`)
-  }
-}
-
-/** A failure stays in the panel and the transcript: a toast is gone in seconds. */
-function fail($: EngineInterface, id: string, reason: string): void {
-  lastError = `切换失败：${reason}`
-  $.ui.log(`session-history: 切换到 ${id} 失败：${reason}`)
-  $.ui.toast(lastError)
-  $.ui.invalidate('ui.render')
-}
-
-/** The engine restores the model a resumed conversation ran with; keep the one in use instead. */
-async function keepModel($: EngineInterface, model: string): Promise<void> {
-  if (model === '') return
-  try {
-    if ((await $.session.model()) === model) return
-  } catch {}
-  try {
-    await $.command.run({ command: 'model', args: model })
-  } catch (error) {
-    $.ui.toast(`会话已切换，但模型没能切回 ${model}：${messageOf(error)}`)
-  }
-}
-
-async function openSession($: EngineInterface, id: string): Promise<void> {
-  if (id === currentId) {
-    $.ui.toast('已经是当前会话')
-    return
-  }
-  // Show the press landing before the engine's swap, which is the slow part.
-  switchingTo = id
-  $.ui.invalidate('ui.render')
-  const model = await $.session.model().catch(() => '')
-  let result: Awaited<ReturnType<EngineInterface['session']['load']>>
-  try {
-    result = await $.session.load({ id })
-  } catch (error) {
-    switchingTo = ''
-    fail($, id, messageOf(error))
-    return
-  } finally {
-    switchingTo = ''
-    $.ui.invalidate('ui.render')
-  }
-  if (result.skip !== undefined) {
-    fail($, id, result.skip)
-    return
-  }
-  // The swap has happened: whatever fails below is not a failed switch, and none of it blocks the press.
-  lastError = ''
-  void refresh($).catch(() => undefined)
-  void keepModel($, model)
-  $.ui.toast('已切换会话')
+  toast($, await store.purgeTrashed(item))
 }
 
 export const register: Register = on => {
   let timer: { cancel: () => void } | undefined
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: COMMAND,
-      description: '历史对话：列出、删除并切换本项目的会话',
-    })
-    await refresh($)
+    const s = getStore($)
+    await registerCommand($)
+    try {
+      await s.refresh()
+    } catch {
+      // A failed initial refresh must not block session start; the pane still
+      // renders and the refresh button recovers.
+    }
     void $.ui.open({ id: PANE, title: '历史对话', columns: 42 }).catch(() => undefined)
     timer?.cancel()
     timer = $.clock.every(REFRESH_MS, () => {
       void (async () => {
-        const panes = await $.ui.panes()
-        if (!panes.some(pane => pane.id === PANE)) return
-        if (view === 'list') await refresh($)
+        try {
+          const panes = await $.ui.panes()
+          if (!panes.some(pane => pane.id === PANE)) return
+          if (s.getState().view === 'list') await s.refresh()
+        } catch {
+          // A transient timer failure is ignored; the next tick retries.
+        }
       })()
     })
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined && view === 'list') await refresh($)
+    const s = getStore($)
+    if (e.agentId === undefined && s.getState().view === 'list') await s.refresh()
     return next(e)
   })
 
   on('command.run', { command: COMMAND }, async $ => {
-    view = 'list'
-    await refresh($)
+    const s = getStore($)
+    await s.showList()
     const opened = await $.ui.open({ id: PANE, title: '历史对话', columns: 42 }).catch(() => undefined)
     if (opened === undefined || !opened.isPlaced) {
       return { text: '历史对话面板没能打开；终端太窄时它会排在输入框上方。' }
@@ -436,99 +193,88 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => {
+    const s = getStore($)
     const { Box, Button, Text } = $.ui.resolve(e)
-    const list = view === 'trash' ? [] : entries
-    const title = view === 'trash' ? '回收站' : '历史对话'
+    const state = s.getState()
+    const list = state.view === 'trash' ? [] : state.entries
+    const title = state.view === 'trash' ? '回收站' : '历史对话'
+    const surface = e.surface ?? 'terminal'
+    const canLoad = canLoadSession(state.capabilities, surface)
+    const unavailable = capabilitiesMessage(state.capabilities)
 
     return (
       <Box flexDirection="column">
         <Box justifyContent="space-between" marginBottom={1}>
           <Text weight="semibold">
-            {title} <Text dimColor>{view === 'trash' ? trashed.length : list.length}</Text>
+            {title} <Text dimColor>{state.view === 'trash' ? state.trashed.length : list.length}</Text>
           </Text>
           <Box>
-            {view === 'list' && (
-              <Button
-                key="trash"
-                plain
-                dimColor
-                onPress={() => {
-                  void loadTrash($)
-                }}
-              >
+            {state.view === 'list' && (
+              <Button key="trash" plain dimColor onPress={() => void s.loadTrash()}>
                 回收站{'  '}
               </Button>
             )}
-            {view === 'trash' && (
-              <Button
-                key="back"
-                plain
-                dimColor
-                onPress={() => {
-                  view = 'list'
-                  void refresh($)
-                }}
-              >
+            {state.view === 'trash' && (
+              <Button key="back" plain dimColor onPress={() => void s.showList()}>
                 返回{'  '}
               </Button>
             )}
-            <Button
-              key="refresh"
-              plain
-              dimColor
-              onPress={() => {
-                void refreshCurrentView($)
-              }}
-            >
-              {isBusy ? '处理中…' : '刷新'}
+            <Button key="refresh" plain dimColor onPress={() => void s.refreshCurrentView()}>
+              {state.refreshing ? '处理中…' : '刷新'}
             </Button>
           </Box>
         </Box>
-        {lastError !== '' && <Text color="red">{lastError}</Text>}
-        {view === 'list' && list.length === 0 && (
-          <Text dimColor>{isBusy ? '读取中…' : '暂无历史会话'}</Text>
+        {state.lastError !== '' && <Text color="red">{state.lastError}</Text>}
+        {state.view === 'list' && unavailable !== undefined && (
+          <Text dimColor>{unavailable}</Text>
         )}
-        {view === 'list' &&
+        {state.view === 'list' && unavailable === undefined && list.length === 0 && (
+          <Text dimColor>{state.refreshing ? '读取中…' : '暂无历史会话'}</Text>
+        )}
+        {state.view === 'list' &&
           list.map(entry => {
-            const isCurrent = entry.id === currentId
+            const isCurrent = entry.id === state.currentId
             return (
               <Box key={entry.id} flexDirection="row" justifyContent="space-between">
                 <Box flexGrow={1}>
-                  <Button
-                    key={`open-${entry.id}`}
-                    plain
-                    onPress={() => {
-                      void openSession($, entry.id)
-                    }}
-                  >
-                    <Text
-                      color={isCurrent ? 'claude' : undefined}
-                      weight={isCurrent ? 'semibold' : undefined}
-                      wrap="truncate-end"
-                      maxLines={1}
+                  {canLoad ? (
+                    <Button
+                      key={`open-${entry.id}`}
+                      plain
+                      onPress={() => void openHandler($, s, entry.id)}
                     >
+                      <Text
+                        color={isCurrent ? 'claude' : undefined}
+                        weight={isCurrent ? 'semibold' : undefined}
+                        wrap="truncate-end"
+                        maxLines={1}
+                      >
+                        {isCurrent ? '▸ ' : '  '}
+                        {entry.title === '' ? '（无标题）' : entry.title}
+                        {entry.id === state.switchingTo ? '  切换中…' : ''}
+                      </Text>
+                    </Button>
+                  ) : (
+                    <Text dimColor wrap="truncate-end" maxLines={1}>
                       {isCurrent ? '▸ ' : '  '}
                       {entry.title === '' ? '（无标题）' : entry.title}
-                      {entry.id === switchingTo ? '  切换中…' : ''}
                     </Text>
-                  </Button>
+                  )}
                 </Box>
                 <Button
                   key={`trash-${entry.id}`}
                   plain
                   dimColor
-                  onPress={() => {
-                    void trashSession($, entry)
-                  }}
+                  onPress={() => void trashHandler($, s, entry)}
                 >
                   ×
                 </Button>
               </Box>
             )
           })}
-        {view === 'trash' && trashed.length === 0 && <Text dimColor>回收站是空的</Text>}
-        {view === 'trash' &&
-          trashed.map(item => (
+        {state.view === 'trash' && state.trashed.length === 0 && <Text dimColor>回收站是空的</Text>}
+        {state.view === 'trash' &&
+          state.trashed.map(item => (
             <Box key={`${item.slug}-${item.id}-${item.deletedAt}`} flexDirection="row" justifyContent="space-between">
               <Box flexGrow={1}>
                 <Text wrap="truncate-end" maxLines={1}>
@@ -541,9 +287,7 @@ export const register: Register = on => {
                   key={`restore-${item.slug}-${item.id}`}
                   plain
                   dimColor
-                  onPress={() => {
-                    void restoreTrashed($, item)
-                  }}
+                  onPress={() => void restoreHandler($, s, item)}
                 >
                   恢复{'  '}
                 </Button>
@@ -551,9 +295,7 @@ export const register: Register = on => {
                   key={`purge-${item.slug}-${item.id}`}
                   plain
                   dimColor
-                  onPress={() => {
-                    void purgeTrashed($, item)
-                  }}
+                  onPress={() => void purgeHandler($, s, item)}
                 >
                   彻底删除
                 </Button>
