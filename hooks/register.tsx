@@ -63,6 +63,21 @@ function getStore($: EngineInterface): Store {
   return store
 }
 
+async function registerCommand($: EngineInterface): Promise<void> {
+  try {
+    await $.command.register({
+      name: COMMAND,
+      description: '历史对话：列出、删除并切换本项目的会话',
+    })
+  } catch (error) {
+    // Idempotent/non-fatal: a duplicate registration or a transient failure
+    // must not block session start — the pane auto-opens regardless.
+    $.ui.log(
+      `session-history: /${COMMAND} 注册失败：${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
 async function confirm($: EngineInterface, question: string, yes: string): Promise<boolean> {
   try {
     return (await $.ui.ask(question, [yes, '取消'])) === yes
@@ -104,18 +119,24 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     const s = getStore($)
-    await $.command.register({
-      name: COMMAND,
-      description: '历史对话：列出、删除并切换本项目的会话',
-    })
-    await s.refresh()
+    await registerCommand($)
+    try {
+      await s.refresh()
+    } catch {
+      // A failed initial refresh must not block session start; the pane still
+      // renders and the refresh button recovers.
+    }
     void $.ui.open({ id: PANE, title: '历史对话', columns: 42 }).catch(() => undefined)
     timer?.cancel()
     timer = $.clock.every(REFRESH_MS, () => {
       void (async () => {
-        const panes = await $.ui.panes()
-        if (!panes.some(pane => pane.id === PANE)) return
-        if (s.getState().view === 'list') await s.refresh()
+        try {
+          const panes = await $.ui.panes()
+          if (!panes.some(pane => pane.id === PANE)) return
+          if (s.getState().view === 'list') await s.refresh()
+        } catch {
+          // A transient timer failure is ignored; the next tick retries.
+        }
       })()
     })
     return next(e)
