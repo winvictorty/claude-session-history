@@ -88,6 +88,15 @@ export function cleanTitle(value: string): string {
   return maskSecrets(stripControls(value)).replace(/\s+/g, ' ').trim()
 }
 
+/**
+ * A transcript's `cwd` is rendered in the recycle bin. Unlike titles it is a
+ * path, so whitespace is preserved, but controls and secret shapes are still
+ * stripped so a tampered transcript cannot inject terminal escapes into the pane.
+ */
+export function cleanCwd(value: string): string {
+  return truncateCodePoints(maskSecrets(stripControls(value)), 512)
+}
+
 /** Scans transcript lines; the last custom/ai title wins, the first prompt wins. */
 export function scanTranscript(text: string, found: Found): void {
   for (const line of text.split('\n')) {

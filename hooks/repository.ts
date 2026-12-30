@@ -1,4 +1,5 @@
 import {
+  cleanCwd,
   displayTitle,
   folderOf,
   join,
@@ -63,7 +64,7 @@ async function readMeta(adapter: FsAdapter, path: string, size: number): Promise
     // The first line of a tail read is cut mid-row: drop it.
     scanTranscript(tail.slice(tail.indexOf('\n') + 1), found)
   }
-  return { title: displayTitle({ title: found.custom || found.ai || found.prompt, cwd: found.cwd }), cwd: found.cwd }
+  return { title: displayTitle({ title: found.custom || found.ai || found.prompt, cwd: found.cwd }), cwd: cleanCwd(found.cwd) }
 }
 
 /** Titles change with the transcript, so its mtime is the cache key. */

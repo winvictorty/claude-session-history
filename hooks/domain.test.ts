@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import {
   baseOf,
+  cleanCwd,
   cleanTitle,
   displayTitle,
   folderOf,
@@ -87,6 +88,15 @@ test('handles unix and windows paths without changing separators', () => {
     expect(truncateCodePoints('A😀BC', 0)).toBe('')
     expect(truncateCodePoints('A😀BC', 99)).toBe('A😀BC')
     expect(displayTitle({ title: '😀'.repeat(161), cwd: '' })).toBe('😀'.repeat(160))
+  })
+
+  test('cleanCwd strips controls and secrets but keeps path whitespace', () => {
+    const cwd = '/work/my project\x1b]8;;http://evil\x07\x1b\\sk-ant-api03_secretkey'
+    const cleaned = cleanCwd(cwd)
+
+    expect(cleaned).not.toContain('\x1b')
+    expect(cleaned).not.toContain('secretkey')
+    expect(cleaned).toContain('/work/my project')
   })
 
   test('scans cwd, skips empty and markup prompts, and keeps the first prompt', () => {
