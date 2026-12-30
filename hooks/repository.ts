@@ -67,11 +67,11 @@ async function readMeta(adapter: FsAdapter, path: string, size: number): Promise
   return { title: displayTitle({ title: found.custom || found.ai || found.prompt, cwd: found.cwd }), cwd: cleanCwd(found.cwd) }
 }
 
-/** Titles change with the transcript, so its mtime is the cache key. */
+/** Titles change with the transcript, so its mtime and size are the cache key. */
 const metaCache = new Map<string, Meta>()
 
 async function metaOf(adapter: FsAdapter, path: string, size: number, mtimeMs: number): Promise<Meta> {
-  const key = `${path}:${mtimeMs}`
+  const key = `${path}:${size}:${mtimeMs}`
   const cached = metaCache.get(key)
   if (cached !== undefined) return cached
   let meta: Meta = { title: '', cwd: '' }

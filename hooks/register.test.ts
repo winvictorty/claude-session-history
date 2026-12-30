@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 
-import { register } from './register'
+import { dirCommands, register } from './register'
 
 type AnyFn = (...args: any[]) => any
 
@@ -94,4 +94,14 @@ test('session start stays non-fatal when the refresh notify throws', async () =>
   })
 
   expect(nextCalled).toBe(true)
+})
+
+test('dirCommands uses cmd builtins on Windows and Unix commands elsewhere', () => {
+  expect(dirCommands('windows').ensureDir('C:\\a\\b')).toEqual(['cmd', '/d', '/c', 'mkdir', 'C:\\a\\b'])
+  expect(dirCommands('windows').moveTree('s', 'd')).toEqual(['cmd', '/d', '/c', 'move', '/y', 's', 'd'])
+  expect(dirCommands('windows').removeTree('p')).toEqual(['cmd', '/d', '/c', 'rmdir', '/s', '/q', 'p'])
+
+  expect(dirCommands('macos').ensureDir('/a/b')).toEqual(['mkdir', '-p', '/a/b'])
+  expect(dirCommands('linux').moveTree('s', 'd')).toEqual(['mv', 's', 'd'])
+  expect(dirCommands('wsl').removeTree('/p')).toEqual(['rm', '-rf', '/p'])
 })

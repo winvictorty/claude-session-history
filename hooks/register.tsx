@@ -9,19 +9,53 @@ const COMMAND = 'session-history'
 const REFRESH_MS = 20_000
 
 /**
+ * The argv arrays for directory operations `$.fs` cannot express (it moves and
+ * removes only regular files). Windows has no `mkdir -p`/`mv`/`rm`; its
+ * equivalents live in `cmd.exe`, so the commands differ per platform.
+ */
+export function dirCommands(platform: string): {
+  ensureDir: (path: string) => string[]
+  moveTree: (src: string, dst: string) => string[]
+  removeTree: (path: string) => string[]
+} {
+  if (platform === 'windows') {
+    return {
+      ensureDir: path => ['cmd', '/d', '/c', 'mkdir', path],
+      moveTree: (src, dst) => ['cmd', '/d', '/c', 'move', '/y', src, dst],
+      removeTree: path => ['cmd', '/d', '/c', 'rmdir', '/s', '/q', path],
+    }
+  }
+  return {
+    ensureDir: path => ['mkdir', '-p', path],
+    moveTree: (src, dst) => ['mv', src, dst],
+    removeTree: path => ['rm', '-rf', path],
+  }
+}
+
+/**
  * Binds the repository's narrow filesystem surface to the engine. `$.fs`
  * moves/removes only regular files, so directory moves and recursive removal
- * (session sidecars) fall back to `$.process.run`; that surface is isolated
- * here so Task 4 can make it platform-aware in one place.
+ * (session sidecars) fall back to `$.process.run` with the right commands for
+ * the platform, resolved lazily from `$.session.info()`.
  */
 function makeFsAdapter($: EngineInterface): FsAdapter {
+  let platform: string | undefined
+  const platformOf = async (): Promise<string> => {
+    if (platform !== undefined) return platform
+    try {
+      platform = (await $.session.info()).platform ?? 'unknown'
+    } catch {
+      platform = 'unknown'
+    }
+    return platform
+  }
   return {
     list: path => $.fs.list(path),
     read: (path, opts) => $.fs.read(path, opts ?? {}),
     exists: path => $.fs.exists(path),
     isSymlink: path => $.fs.stat(path).then(stat => stat.isLink).catch(() => false),
     ensureDir: async path => {
-      await $.process.run(['mkdir', '-p', path])
+      await $.process.run(dirCommands(await platformOf()).ensureDir(path))
     },
     move: async (src, dst, opts) => {
       if (opts?.noClobber) {
@@ -40,10 +74,10 @@ function makeFsAdapter($: EngineInterface): FsAdapter {
       return true
     },
     moveTree: async (src, dst) => {
-      await $.process.run(['mv', src, dst])
+      await $.process.run(dirCommands(await platformOf()).moveTree(src, dst))
     },
     removeTree: async path => {
-      await $.process.run(['rm', '-rf', path])
+      await $.process.run(dirCommands(await platformOf()).removeTree(path))
     },
   }
 }
