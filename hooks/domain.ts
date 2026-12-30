@@ -30,7 +30,12 @@ export function separatorOf(path: string): string {
 export function folderOf(path: string): string {
   const separator = separatorOf(path)
   const at = path.lastIndexOf(separator)
-  return at <= 0 ? path : path.slice(0, at)
+  if (at < 0) return path
+  // Windows drive root: keep the trailing separator ("C:\file" -> "C:\").
+  if (separator === '\\' && at === 2 && path[1] === ':') return path.slice(0, at + 1)
+  // Filesystem root: keep the leading separator ("/file" -> "/").
+  if (at === 0) return path.slice(0, 1)
+  return path.slice(0, at)
 }
 
 export function baseOf(path: string): string {
@@ -55,16 +60,24 @@ export function userText(content: unknown): string | undefined {
 }
 
 function stripControls(value: string): string {
-  // OSC sequences must be removed before the generic C0 pass, including BEL/ST terminated forms.
-  const withoutOsc = value.replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, '')
-  const withoutAnsi = withoutOsc.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-  return withoutAnsi.replace(/[\u0000-\u001f\u007f]/g, '')
+  // Remove OSC sequences before the generic control pass. Two forms each:
+  // 7-bit ESC ] ... (BEL or ESC \) and C1 U+009D ... (U+009C or end of string).
+  const withoutOsc = value
+    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, '')
+    .replace(/\u009d[\s\S]*?(?:\u009c|$)/g, '')
+  // Remove CSI sequences: 7-bit ESC [ ... final byte and C1 U+009B ... final byte.
+  const withoutCsi = withoutOsc
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\u009b[0-?]*[ -/]*[@-~]/g, '')
+  // Strip any remaining C0, DEL, and C1 control characters.
+  return withoutCsi.replace(/[\u0000-\u001f\u007f\u0080-\u009f]/g, '')
 }
 
 function maskSecrets(value: string): string {
   return value
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/gi, '[redacted]')
-    .replace(/\b(?:sk|pk)[_-](?:live|test)[_-][A-Za-z0-9_-]{12,}\b/g, '[redacted]')
+    .replace(/\b(?:sk|pk|rk)[_-](?:live|test|proj|ant)[_-][A-Za-z0-9_-]{8,}\b/g, '[redacted]')
+    .replace(/\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_-]{8,}\b/g, '[redacted]')
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[redacted]')
     .replace(/\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret)\s*[:=]\s*[^\s,;]+/gi, '[redacted]')
     .replace(/\{\{[^{}\s]{8,}\}\}/g, '[redacted]')
