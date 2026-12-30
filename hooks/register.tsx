@@ -1,26 +1,25 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
   baseOf,
-  displayTitle,
   folderOf,
   join,
-  scanTranscript,
   type Entry,
-  type Found,
-  type Meta,
   type Trashed,
   type View,
 } from './domain'
+import {
+  purgeEntry,
+  readProject,
+  readTrash,
+  restoreEntry,
+  trashEntry,
+  type FsAdapter,
+  type OperationResult,
+} from './repository'
 
 const PANE = 'session-history'
 const COMMAND = 'session-history'
-// `ai-title` rows are written near the top of a transcript, `custom-title`
-// (/rename) and the newest `ai-title` can land anywhere, so read both ends.
-const HEAD_BYTES = 256 * 1024
-const TAIL_BYTES = 64 * 1024
 const REFRESH_MS = 20_000
-const SESSION_FILE = /^[0-9a-fA-F-]{36}\.jsonl$/
-const TRASH_FILE = /^([0-9a-fA-F-]{36})\.(\d+)\.jsonl$/
 
 let view: View = 'list'
 let entries: Entry[] = []
@@ -31,35 +30,49 @@ let trashRoot = ''
 let isBusy = false
 let switchingTo = ''
 let lastError = ''
-const metaCache = new Map<string, Meta>()
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-async function readMeta($: EngineInterface, path: string, size: number): Promise<Meta> {
-  const found: Found = { custom: '', ai: '', prompt: '', cwd: '' }
-  scanTranscript(await $.fs.read(path, { length: HEAD_BYTES }), found)
-  if (size > HEAD_BYTES) {
-    const offset = Math.max(HEAD_BYTES, size - TAIL_BYTES)
-    const tail = await $.fs.read(path, { offset, length: size - offset })
-    // The first line of a tail read is cut mid-row: drop it.
-    scanTranscript(tail.slice(tail.indexOf('\n') + 1), found)
+/**
+ * Binds the repository's narrow filesystem surface to the engine. `$.fs`
+ * moves/removes only regular files, so directory moves and recursive removal
+ * (session sidecars) fall back to `$.process.run`; that surface is isolated
+ * here so Task 4 can make it platform-aware in one place.
+ */
+function makeFsAdapter($: EngineInterface): FsAdapter {
+  return {
+    list: path => $.fs.list(path),
+    read: (path, opts) => $.fs.read(path, opts ?? {}),
+    exists: path => $.fs.exists(path),
+    isSymlink: path => $.fs.stat(path).then(stat => stat.isLink).catch(() => false),
+    ensureDir: async path => {
+      await $.process.run(['mkdir', '-p', path])
+    },
+    move: async (src, dst, opts) => {
+      if (opts?.noClobber) {
+        // Claim the destination atomically only while absent, then move over it.
+        const claim = await $.fs.write(dst, '', { ifVersion: 0 })
+        if (!claim.isSet) return false
+        try {
+          await $.fs.rename(src, dst)
+        } catch (error) {
+          await $.fs.remove(dst).catch(() => undefined)
+          throw error
+        }
+        return true
+      }
+      await $.fs.rename(src, dst)
+      return true
+    },
+    moveTree: async (src, dst) => {
+      await $.process.run(['mv', src, dst])
+    },
+    removeTree: async path => {
+      await $.process.run(['rm', '-rf', path])
+    },
   }
-  return { title: displayTitle({ title: found.custom || found.ai || found.prompt, cwd: found.cwd }), cwd: found.cwd }
-}
-
-/** Titles change with the transcript, so its mtime is the cache key. */
-async function metaOf($: EngineInterface, path: string, size: number, mtimeMs: number): Promise<Meta> {
-  const key = `${path}:${mtimeMs}`
-  const cached = metaCache.get(key)
-  if (cached !== undefined) return cached
-  let meta: Meta = { title: '', cwd: '' }
-  try {
-    meta = await readMeta($, path, size)
-  } catch {}
-  metaCache.set(key, meta)
-  return meta
 }
 
 async function projectsRootOf($: EngineInterface): Promise<string> {
@@ -67,25 +80,6 @@ async function projectsRootOf($: EngineInterface): Promise<string> {
   if (transcriptPath !== '') return folderOf(folderOf(transcriptPath))
   const home = await $.env.get('HOME').catch(() => undefined)
   return home === undefined ? '' : join(home, '.claude', 'projects')
-}
-
-async function readProject($: EngineInterface, folder: string, slug: string): Promise<Entry[]> {
-  const files = await $.fs.list(folder)
-  const found: Entry[] = []
-  for (const file of files) {
-    if (file.kind !== 'file' || !SESSION_FILE.test(file.name)) continue
-    const path = join(folder, file.name)
-    const meta = await metaOf($, path, file.size, file.mtimeMs)
-    found.push({
-      id: file.name.slice(0, -'.jsonl'.length),
-      title: meta.title,
-      mtimeMs: file.mtimeMs,
-      slug,
-      path,
-    })
-  }
-  found.sort((left, right) => right.mtimeMs - left.mtimeMs)
-  return found
 }
 
 /** The running conversation first, the rest by most recent change. */
@@ -105,7 +99,11 @@ async function refresh($: EngineInterface): Promise<void> {
     if (transcriptPath === '') {
       entries = []
     } else {
-      entries = pinCurrent(await readProject($, folderOf(transcriptPath), baseOf(folderOf(transcriptPath))), currentId)
+      const adapter = makeFsAdapter($)
+      entries = pinCurrent(
+        await readProject(adapter, folderOf(transcriptPath), baseOf(folderOf(transcriptPath))),
+        currentId,
+      )
     }
     lastError = ''
   } catch (error) {
@@ -116,51 +114,13 @@ async function refresh($: EngineInterface): Promise<void> {
   }
 }
 
-async function readTrash($: EngineInterface): Promise<Trashed[]> {
-  const found: Trashed[] = []
-  if (trashRoot === '') return found
-  let slugs
-  try {
-    slugs = await $.fs.list(trashRoot)
-  } catch {
-    return found
-  }
-  for (const dir of slugs) {
-    if (dir.kind !== 'dir' || dir.name.startsWith('.')) continue
-    const folder = join(trashRoot, dir.name)
-    let files
-    try {
-      files = await $.fs.list(folder)
-    } catch {
-      continue
-    }
-    for (const file of files) {
-      if (file.kind !== 'file') continue
-      const match = TRASH_FILE.exec(file.name)
-      if (match === null) continue
-      const path = join(folder, file.name)
-      const meta = await metaOf($, path, file.size, file.mtimeMs)
-      found.push({
-        id: match[1] ?? '',
-        title: meta.title,
-        slug: dir.name,
-        cwd: meta.cwd,
-        path,
-        deletedAt: Number(match[2]),
-      })
-    }
-  }
-  found.sort((left, right) => right.deletedAt - left.deletedAt)
-  return found
-}
-
 async function loadTrash($: EngineInterface): Promise<void> {
   if (isBusy) return
   isBusy = true
   try {
     if (projectsRoot === '') projectsRoot = await projectsRootOf($)
     trashRoot = projectsRoot === '' ? '' : join(folderOf(projectsRoot), 'session-history-trash')
-    trashed = await readTrash($)
+    trashed = await readTrash(makeFsAdapter($), trashRoot)
     view = 'trash'
     lastError = ''
   } catch (error) {
@@ -187,6 +147,18 @@ async function confirm($: EngineInterface, question: string, yes: string): Promi
   }
 }
 
+/** Surfaces an operation result; only a hard failure gets the failure prefix. */
+function report($: EngineInterface, result: OperationResult): void {
+  $.ui.toast(result.status === 'failed' ? `操作失败：${result.message}` : result.message)
+}
+
+/** Refresh after an operation that actually changed something on disk. */
+async function refreshAfter($: EngineInterface, result: OperationResult): Promise<void> {
+  if (result.status === 'completed' || result.status === 'partial') {
+    await refreshCurrentView($)
+  }
+}
+
 async function trashSession($: EngineInterface, entry: Entry): Promise<void> {
   if (entry.id === currentId) {
     $.ui.toast('不能删除当前会话')
@@ -198,58 +170,24 @@ async function trashSession($: EngineInterface, entry: Entry): Promise<void> {
   }
   const name = entry.title === '' ? '（无标题）' : entry.title
   if (!(await confirm($, `删除「${name}」？移到回收站，可恢复。`, '删除'))) return
-  try {
-    const folder = join(trashRoot, entry.slug)
-    await $.process.run(['mkdir', '-p', folder])
-    const stamp = Date.now()
-    await $.process.run(['mv', entry.path, join(folder, `${entry.id}.${stamp}.jsonl`)])
-    const sidecar = join(folderOf(entry.path), entry.id)
-    if (await $.fs.exists(sidecar).catch(() => false)) {
-      await $.process.run(['mv', sidecar, join(folder, `${entry.id}.${stamp}`)])
-    }
-    $.ui.toast('已移到回收站')
-    await refreshCurrentView($)
-  } catch (error) {
-    $.ui.toast(`删除失败：${messageOf(error)}`)
-  }
+  const result = await trashEntry(makeFsAdapter($), entry, trashRoot)
+  report($, result)
+  await refreshAfter($, result)
 }
 
 async function restoreTrashed($: EngineInterface, item: Trashed): Promise<void> {
   if (projectsRoot === '') return
-  try {
-    const folder = join(projectsRoot, item.slug)
-    const target = join(folder, `${item.id}.jsonl`)
-    if (await $.fs.exists(target).catch(() => false)) {
-      $.ui.toast('同名会话已经存在，恢复会覆盖它')
-      return
-    }
-    await $.process.run(['mkdir', '-p', folder])
-    await $.process.run(['mv', item.path, target])
-    const sidecar = join(trashRoot, item.slug, `${item.id}.${item.deletedAt}`)
-    if (await $.fs.exists(sidecar).catch(() => false)) {
-      await $.process.run(['mv', sidecar, join(folder, item.id)])
-    }
-    $.ui.toast('已恢复')
-    await loadTrash($)
-  } catch (error) {
-    $.ui.toast(`恢复失败：${messageOf(error)}`)
-  }
+  const result = await restoreEntry(makeFsAdapter($), item, projectsRoot, trashRoot)
+  report($, result)
+  await refreshAfter($, result)
 }
 
 async function purgeTrashed($: EngineInterface, item: Trashed): Promise<void> {
   const name = item.title === '' ? '（无标题）' : item.title
   if (!(await confirm($, `彻底删除「${name}」？不可恢复。`, '彻底删除'))) return
-  try {
-    await $.process.run(['rm', '-rf', item.path])
-    const sidecar = join(trashRoot, item.slug, `${item.id}.${item.deletedAt}`)
-    if (await $.fs.exists(sidecar).catch(() => false)) {
-      await $.process.run(['rm', '-rf', sidecar])
-    }
-    $.ui.toast('已彻底删除')
-    await loadTrash($)
-  } catch (error) {
-    $.ui.toast(`删除失败：${messageOf(error)}`)
-  }
+  const result = await purgeEntry(makeFsAdapter($), item, trashRoot)
+  report($, result)
+  await refreshAfter($, result)
 }
 
 /** A failure stays in the panel and the transcript: a toast is gone in seconds. */
