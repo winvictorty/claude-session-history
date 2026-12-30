@@ -1,35 +1,11 @@
 import type { EngineInterface, Register } from 'claude-code'
-import {
-  baseOf,
-  folderOf,
-  join,
-  type Entry,
-  type Trashed,
-  type View,
-} from './domain'
-import {
-  purgeEntry,
-  readProject,
-  readTrash,
-  restoreEntry,
-  trashEntry,
-  type FsAdapter,
-  type OperationResult,
-} from './repository'
+import { baseOf, type Entry, type Trashed } from './domain'
+import { type FsAdapter } from './repository'
+import { createStore, type ActionResult, type SessionAdapter, type Store } from './store'
 
 const PANE = 'session-history'
 const COMMAND = 'session-history'
 const REFRESH_MS = 20_000
-
-let view: View = 'list'
-let entries: Entry[] = []
-let trashed: Trashed[] = []
-let currentId = ''
-let projectsRoot = ''
-let trashRoot = ''
-let isBusy = false
-let switchingTo = ''
-let lastError = ''
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -75,67 +51,38 @@ function makeFsAdapter($: EngineInterface): FsAdapter {
   }
 }
 
-async function projectsRootOf($: EngineInterface): Promise<string> {
-  const { transcriptPath } = await $.session.info()
-  if (transcriptPath !== '') return folderOf(folderOf(transcriptPath))
-  const home = await $.env.get('HOME').catch(() => undefined)
-  return home === undefined ? '' : join(home, '.claude', 'projects')
-}
+let store: Store | undefined
 
-/** The running conversation first, the rest by most recent change. */
-function pinCurrent(list: Entry[], id: string): Entry[] {
-  const current = list.find(entry => entry.id === id)
-  return current === undefined ? list : [current, ...list.filter(entry => entry.id !== id)]
-}
-
-async function refresh($: EngineInterface): Promise<void> {
-  if (isBusy) return
-  isBusy = true
-  try {
-    currentId = await $.session.id()
-    const { transcriptPath } = await $.session.info()
-    if (projectsRoot === '') projectsRoot = await projectsRootOf($)
-    trashRoot = projectsRoot === '' ? '' : join(folderOf(projectsRoot), 'session-history-trash')
-    if (transcriptPath === '') {
-      entries = []
-    } else {
-      const adapter = makeFsAdapter($)
-      entries = pinCurrent(
-        await readProject(adapter, folderOf(transcriptPath), baseOf(folderOf(transcriptPath))),
-        currentId,
-      )
-    }
-    lastError = ''
-  } catch (error) {
-    lastError = messageOf(error)
-  } finally {
-    isBusy = false
-    $.ui.invalidate('ui.render')
+/** Creates the store once per module load, from the first `$` it sees. */
+function getStore($: EngineInterface): Store {
+  if (store === undefined) {
+    store = createStore({
+      adapter: makeFsAdapter($),
+      session: makeSessionAdapter($),
+      home: () => $.env.get('HOME').catch(() => undefined),
+      notify: () => $.ui.invalidate('ui.render'),
+    })
   }
+  return store
 }
 
-async function loadTrash($: EngineInterface): Promise<void> {
-  if (isBusy) return
-  isBusy = true
-  try {
-    if (projectsRoot === '') projectsRoot = await projectsRootOf($)
-    trashRoot = projectsRoot === '' ? '' : join(folderOf(projectsRoot), 'session-history-trash')
-    trashed = await readTrash(makeFsAdapter($), trashRoot)
-    view = 'trash'
-    lastError = ''
-  } catch (error) {
-    lastError = messageOf(error)
-  } finally {
-    isBusy = false
-    $.ui.invalidate('ui.render')
-  }
-}
-
-async function refreshCurrentView($: EngineInterface): Promise<void> {
-  if (view === 'trash') {
-    await loadTrash($)
-  } else {
-    await refresh($)
+function makeSessionAdapter($: EngineInterface): SessionAdapter {
+  return {
+    getSessionId: () => $.session.id(),
+    getSessionInfo: async () => ({ transcriptPath: (await $.session.info()).transcriptPath }),
+    getModel: () => $.session.model(),
+    loadSession: id => $.session.load({ id }),
+    restoreModel: async model => {
+      if (model === '') return
+      try {
+        if ((await $.session.model()) === model) return
+      } catch {}
+      try {
+        await $.command.run({ command: 'model', args: model })
+      } catch (error) {
+        $.ui.toast(`会话已切换，但模型没能切回 ${model}：${messageOf(error)}`)
+      }
+    },
   }
 }
 
@@ -147,130 +94,65 @@ async function confirm($: EngineInterface, question: string, yes: string): Promi
   }
 }
 
-/** Surfaces an operation result; only a hard failure gets the failure prefix. */
-function report($: EngineInterface, result: OperationResult): void {
-  $.ui.toast(result.status === 'failed' ? `操作失败：${result.message}` : result.message)
+function toast($: EngineInterface, result: ActionResult): void {
+  if (result.status === 'done' || result.status === 'blocked') $.ui.toast(result.message)
 }
 
-/** Refresh after an operation that actually changed something on disk. */
-async function refreshAfter($: EngineInterface, result: OperationResult): Promise<void> {
-  if (result.status === 'completed' || result.status === 'partial') {
-    await refreshCurrentView($)
+async function openHandler($: EngineInterface, store: Store, id: string): Promise<void> {
+  const result = await store.openSession(id)
+  if (result.status === 'blocked' && result.message.startsWith('切换失败')) {
+    $.ui.log(`session-history: 切换到 ${id} 失败：${result.message.slice('切换失败：'.length)}`)
   }
+  toast($, result)
 }
 
-async function trashSession($: EngineInterface, entry: Entry): Promise<void> {
-  if (entry.id === currentId) {
-    $.ui.toast('不能删除当前会话')
-    return
-  }
-  if (trashRoot === '') {
-    $.ui.toast('找不到回收站位置')
-    return
-  }
+async function trashHandler($: EngineInterface, store: Store, entry: Entry): Promise<void> {
   const name = entry.title === '' ? '（无标题）' : entry.title
   if (!(await confirm($, `删除「${name}」？移到回收站，可恢复。`, '删除'))) return
-  const result = await trashEntry(makeFsAdapter($), entry, trashRoot)
-  report($, result)
-  await refreshAfter($, result)
+  toast($, await store.trashSession(entry))
 }
 
-async function restoreTrashed($: EngineInterface, item: Trashed): Promise<void> {
-  if (projectsRoot === '') return
-  const result = await restoreEntry(makeFsAdapter($), item, projectsRoot, trashRoot)
-  report($, result)
-  await refreshAfter($, result)
+async function restoreHandler($: EngineInterface, store: Store, item: Trashed): Promise<void> {
+  toast($, await store.restoreTrashed(item))
 }
 
-async function purgeTrashed($: EngineInterface, item: Trashed): Promise<void> {
+async function purgeHandler($: EngineInterface, store: Store, item: Trashed): Promise<void> {
   const name = item.title === '' ? '（无标题）' : item.title
   if (!(await confirm($, `彻底删除「${name}」？不可恢复。`, '彻底删除'))) return
-  const result = await purgeEntry(makeFsAdapter($), item, trashRoot)
-  report($, result)
-  await refreshAfter($, result)
-}
-
-/** A failure stays in the panel and the transcript: a toast is gone in seconds. */
-function fail($: EngineInterface, id: string, reason: string): void {
-  lastError = `切换失败：${reason}`
-  $.ui.log(`session-history: 切换到 ${id} 失败：${reason}`)
-  $.ui.toast(lastError)
-  $.ui.invalidate('ui.render')
-}
-
-/** The engine restores the model a resumed conversation ran with; keep the one in use instead. */
-async function keepModel($: EngineInterface, model: string): Promise<void> {
-  if (model === '') return
-  try {
-    if ((await $.session.model()) === model) return
-  } catch {}
-  try {
-    await $.command.run({ command: 'model', args: model })
-  } catch (error) {
-    $.ui.toast(`会话已切换，但模型没能切回 ${model}：${messageOf(error)}`)
-  }
-}
-
-async function openSession($: EngineInterface, id: string): Promise<void> {
-  if (id === currentId) {
-    $.ui.toast('已经是当前会话')
-    return
-  }
-  // Show the press landing before the engine's swap, which is the slow part.
-  switchingTo = id
-  $.ui.invalidate('ui.render')
-  const model = await $.session.model().catch(() => '')
-  let result: Awaited<ReturnType<EngineInterface['session']['load']>>
-  try {
-    result = await $.session.load({ id })
-  } catch (error) {
-    switchingTo = ''
-    fail($, id, messageOf(error))
-    return
-  } finally {
-    switchingTo = ''
-    $.ui.invalidate('ui.render')
-  }
-  if (result.skip !== undefined) {
-    fail($, id, result.skip)
-    return
-  }
-  // The swap has happened: whatever fails below is not a failed switch, and none of it blocks the press.
-  lastError = ''
-  void refresh($).catch(() => undefined)
-  void keepModel($, model)
-  $.ui.toast('已切换会话')
+  toast($, await store.purgeTrashed(item))
 }
 
 export const register: Register = on => {
   let timer: { cancel: () => void } | undefined
 
   on('session.start', async ($, e, next) => {
+    const s = getStore($)
     await $.command.register({
       name: COMMAND,
       description: '历史对话：列出、删除并切换本项目的会话',
     })
-    await refresh($)
+    await s.refresh()
     void $.ui.open({ id: PANE, title: '历史对话', columns: 42 }).catch(() => undefined)
     timer?.cancel()
     timer = $.clock.every(REFRESH_MS, () => {
       void (async () => {
         const panes = await $.ui.panes()
         if (!panes.some(pane => pane.id === PANE)) return
-        if (view === 'list') await refresh($)
+        if (s.getState().view === 'list') await s.refresh()
       })()
     })
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined && view === 'list') await refresh($)
+    const s = getStore($)
+    if (e.agentId === undefined && s.getState().view === 'list') await s.refresh()
     return next(e)
   })
 
   on('command.run', { command: COMMAND }, async $ => {
-    view = 'list'
-    await refresh($)
+    const s = getStore($)
+    await s.showList()
     const opened = await $.ui.open({ id: PANE, title: '历史对话', columns: 42 }).catch(() => undefined)
     if (opened === undefined || !opened.isPlaced) {
       return { text: '历史对话面板没能打开；终端太窄时它会排在输入框上方。' }
@@ -279,70 +161,48 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => {
+    const s = getStore($)
     const { Box, Button, Text } = $.ui.resolve(e)
-    const list = view === 'trash' ? [] : entries
-    const title = view === 'trash' ? '回收站' : '历史对话'
+    const state = s.getState()
+    const list = state.view === 'trash' ? [] : state.entries
+    const title = state.view === 'trash' ? '回收站' : '历史对话'
 
     return (
       <Box flexDirection="column">
         <Box justifyContent="space-between" marginBottom={1}>
           <Text weight="semibold">
-            {title} <Text dimColor>{view === 'trash' ? trashed.length : list.length}</Text>
+            {title} <Text dimColor>{state.view === 'trash' ? state.trashed.length : list.length}</Text>
           </Text>
           <Box>
-            {view === 'list' && (
-              <Button
-                key="trash"
-                plain
-                dimColor
-                onPress={() => {
-                  void loadTrash($)
-                }}
-              >
+            {state.view === 'list' && (
+              <Button key="trash" plain dimColor onPress={() => void s.loadTrash()}>
                 回收站{'  '}
               </Button>
             )}
-            {view === 'trash' && (
-              <Button
-                key="back"
-                plain
-                dimColor
-                onPress={() => {
-                  view = 'list'
-                  void refresh($)
-                }}
-              >
+            {state.view === 'trash' && (
+              <Button key="back" plain dimColor onPress={() => void s.showList()}>
                 返回{'  '}
               </Button>
             )}
-            <Button
-              key="refresh"
-              plain
-              dimColor
-              onPress={() => {
-                void refreshCurrentView($)
-              }}
-            >
-              {isBusy ? '处理中…' : '刷新'}
+            <Button key="refresh" plain dimColor onPress={() => void s.refreshCurrentView()}>
+              {state.refreshing ? '处理中…' : '刷新'}
             </Button>
           </Box>
         </Box>
-        {lastError !== '' && <Text color="red">{lastError}</Text>}
-        {view === 'list' && list.length === 0 && (
-          <Text dimColor>{isBusy ? '读取中…' : '暂无历史会话'}</Text>
+        {state.lastError !== '' && <Text color="red">{state.lastError}</Text>}
+        {state.view === 'list' && list.length === 0 && (
+          <Text dimColor>{state.refreshing ? '读取中…' : '暂无历史会话'}</Text>
         )}
-        {view === 'list' &&
+        {state.view === 'list' &&
           list.map(entry => {
-            const isCurrent = entry.id === currentId
+            const isCurrent = entry.id === state.currentId
             return (
               <Box key={entry.id} flexDirection="row" justifyContent="space-between">
                 <Box flexGrow={1}>
                   <Button
                     key={`open-${entry.id}`}
                     plain
-                    onPress={() => {
-                      void openSession($, entry.id)
-                    }}
+                    onPress={() => void openHandler($, s, entry.id)}
                   >
                     <Text
                       color={isCurrent ? 'claude' : undefined}
@@ -352,7 +212,7 @@ export const register: Register = on => {
                     >
                       {isCurrent ? '▸ ' : '  '}
                       {entry.title === '' ? '（无标题）' : entry.title}
-                      {entry.id === switchingTo ? '  切换中…' : ''}
+                      {entry.id === state.switchingTo ? '  切换中…' : ''}
                     </Text>
                   </Button>
                 </Box>
@@ -360,18 +220,16 @@ export const register: Register = on => {
                   key={`trash-${entry.id}`}
                   plain
                   dimColor
-                  onPress={() => {
-                    void trashSession($, entry)
-                  }}
+                  onPress={() => void trashHandler($, s, entry)}
                 >
                   ×
                 </Button>
               </Box>
             )
           })}
-        {view === 'trash' && trashed.length === 0 && <Text dimColor>回收站是空的</Text>}
-        {view === 'trash' &&
-          trashed.map(item => (
+        {state.view === 'trash' && state.trashed.length === 0 && <Text dimColor>回收站是空的</Text>}
+        {state.view === 'trash' &&
+          state.trashed.map(item => (
             <Box key={`${item.slug}-${item.id}-${item.deletedAt}`} flexDirection="row" justifyContent="space-between">
               <Box flexGrow={1}>
                 <Text wrap="truncate-end" maxLines={1}>
@@ -384,9 +242,7 @@ export const register: Register = on => {
                   key={`restore-${item.slug}-${item.id}`}
                   plain
                   dimColor
-                  onPress={() => {
-                    void restoreTrashed($, item)
-                  }}
+                  onPress={() => void restoreHandler($, s, item)}
                 >
                   恢复{'  '}
                 </Button>
@@ -394,9 +250,7 @@ export const register: Register = on => {
                   key={`purge-${item.slug}-${item.id}`}
                   plain
                   dimColor
-                  onPress={() => {
-                    void purgeTrashed($, item)
-                  }}
+                  onPress={() => void purgeHandler($, s, item)}
                 >
                   彻底删除
                 </Button>
