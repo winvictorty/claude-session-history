@@ -17,7 +17,7 @@ A Claude Code plugin that keeps your project's past conversations one click away
 ## Install
 
 ```
-/plugin install session-history --marketplace wbchen/session-history
+/plugin install session-history --marketplace wbchen/claude-session-history
 ```
 
 Type it at the prompt of a Claude Code 2.1.275 or later session, answer `y` to add the marketplace, then pick a scope. Restart the session if the pane does not appear.
@@ -31,6 +31,16 @@ The pane opens by itself when a session starts. If it does not appear (for examp
 - Terminal only. The pane is docked by Claude Code beside the conversation, which in the fullscreen layout is the right side; a plugin cannot choose the side. On other surfaces (desktop, VS Code) or in hosted/remote sessions there is no local transcript to switch into, so the pane lists nothing and shows the reason instead of offering a broken switch.
 - It reads transcripts under `~/.claude/projects/<project>/` and never modifies their contents or sends them anywhere. Deleting a conversation only moves its files to the recycle bin.
 - Switching is refused while a turn is running or a dialog is open; the pane tells you why.
+
+## Develop
+
+```sh
+claude plugin test .        # runs hooks/*.test.ts
+claude plugin validate .    # type-checks and reports engine refusals
+tsc -p .                    # after the mod has loaded once (.claude-plugin/types/ is generated)
+```
+
+CI (`.github/workflows/ci.yml`) runs the tests and validation on every push and pull request.
 
 ## License
 
