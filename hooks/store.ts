@@ -78,11 +78,13 @@ export interface Store {
   openSession(id: string): Promise<ActionResult>
   trashSession(entry: Entry): Promise<ActionResult>
   toggleSelect(id: string): void
-  selectAll(entries: Entry[]): void
+  selectAll(ids: string[]): void
   clearSelection(): void
   trashSessions(entries: Entry[]): Promise<ActionResult>
   restoreTrashed(item: Trashed): Promise<ActionResult>
   purgeTrashed(item: Trashed): Promise<ActionResult>
+  restoreTrasheds(items: Trashed[]): Promise<ActionResult>
+  purgeTrasheds(items: Trashed[]): Promise<ActionResult>
 }
 
 function messageOf(error: unknown): string {
@@ -285,8 +287,7 @@ export function createStore(deps: StoreDeps): Store {
     notify()
   }
 
-  function selectAll(entries: Entry[]): void {
-    const ids = entries.map(entry => entry.id)
+  function selectAll(ids: string[]): void {
     const allSelected = ids.length > 0 && ids.every(id => state.selected[id])
     if (allSelected) state.selected = {}
     else for (const id of ids) state.selected[id] = true
@@ -344,6 +345,42 @@ export function createStore(deps: StoreDeps): Store {
     })
   }
 
+  async function restoreTrasheds(items: Trashed[]): Promise<ActionResult> {
+    return withItemLock('restore:batch', async () => {
+      let done = 0
+      let failed = 0
+      for (const item of items) {
+        const result = await restoreEntry(adapter, item, state.projectsRoot, state.trashRoot)
+        if (result.status === 'completed' || result.status === 'partial') done++
+        else failed++
+      }
+      state.selected = {}
+      await loadTrash()
+      notify()
+      let message = `已恢复 ${done} 个会话`
+      if (failed > 0) message += `，${failed} 个失败`
+      return { status: 'done', message }
+    })
+  }
+
+  async function purgeTrasheds(items: Trashed[]): Promise<ActionResult> {
+    return withItemLock('purge:batch', async () => {
+      let done = 0
+      let failed = 0
+      for (const item of items) {
+        const result = await purgeEntry(adapter, item, state.trashRoot)
+        if (result.status === 'completed' || result.status === 'partial') done++
+        else failed++
+      }
+      state.selected = {}
+      await loadTrash()
+      notify()
+      let message = `已彻底删除 ${done} 个会话`
+      if (failed > 0) message += `，${failed} 个失败`
+      return { status: 'done', message }
+    })
+  }
+
   return {
     getState: () => state,
     refresh,
@@ -358,5 +395,7 @@ export function createStore(deps: StoreDeps): Store {
     trashSessions,
     restoreTrashed,
     purgeTrashed,
+    restoreTrasheds,
+    purgeTrasheds,
   }
 }

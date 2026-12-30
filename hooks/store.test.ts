@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { createStore, type SessionAdapter, type SessionInfo } from './store'
 import { type FsAdapter, type FsEntry } from './repository'
-import { type Entry } from './domain'
+import { type Entry, type Trashed } from './domain'
 
 function deferred<T>() {
   let resolve!: (v: T) => void
@@ -163,19 +163,17 @@ test('toggleSelect and selectAll manage the selection set', () => {
   const fs = new MockFs()
   const session = new MockSession()
   const store = makeStore(fs, session)
-  const a: Entry = { id: 'a', title: '', mtimeMs: 0, slug: 'slug', path: '/proj/slug/a.jsonl' }
-  const b: Entry = { id: 'b', title: '', mtimeMs: 0, slug: 'slug', path: '/proj/slug/b.jsonl' }
 
   store.toggleSelect('a')
   expect(store.getState().selected.a).toBe(true)
   store.toggleSelect('a')
   expect(store.getState().selected.a).toBeUndefined()
 
-  store.selectAll([a, b])
+  store.selectAll(['a', 'b'])
   expect(store.getState().selected.a).toBe(true)
   expect(store.getState().selected.b).toBe(true)
 
-  store.selectAll([a, b]) // already all selected → deselect all
+  store.selectAll(['a', 'b']) // already all selected → deselect all
   expect(store.getState().selected.a).toBeUndefined()
   expect(store.getState().selected.b).toBeUndefined()
 })
@@ -213,4 +211,36 @@ test('batch trash blocks when only the current session is selected', async () =>
   const r = await store.trashSessions([current])
 
   expect(r.status).toBe('blocked')
+})
+
+test('batch restore restores selected trash items', async () => {
+  const fs = new MockFs()
+  const session = new MockSession()
+  const store = makeStore(fs, session)
+  await store.refresh()
+
+  const a: Trashed = { id: 'aaaa', title: '', slug: 'slug', cwd: '/proj/slug', path: '/session-history-trash/slug/aaaa.jsonl', deletedAt: 1 }
+  const b: Trashed = { id: 'bbbb', title: '', slug: 'slug', cwd: '/proj/slug', path: '/session-history-trash/slug/bbbb.jsonl', deletedAt: 2 }
+
+  const r = await store.restoreTrasheds([a, b])
+
+  expect(r.status).toBe('done')
+  if (r.status === 'done') expect(r.message).toContain('已恢复 2 个会话')
+  expect(Object.keys(store.getState().selected).length).toBe(0)
+})
+
+test('batch purge permanently deletes selected trash items', async () => {
+  const fs = new MockFs()
+  const session = new MockSession()
+  const store = makeStore(fs, session)
+  await store.refresh()
+
+  const a: Trashed = { id: 'aaaa', title: '', slug: 'slug', cwd: '/proj/slug', path: '/session-history-trash/slug/aaaa.jsonl', deletedAt: 1 }
+  const b: Trashed = { id: 'bbbb', title: '', slug: 'slug', cwd: '/proj/slug', path: '/session-history-trash/slug/bbbb.jsonl', deletedAt: 2 }
+
+  const r = await store.purgeTrasheds([a, b])
+
+  expect(r.status).toBe('done')
+  if (r.status === 'done') expect(r.message).toContain('已彻底删除 2 个会话')
+  expect(Object.keys(store.getState().selected).length).toBe(0)
 })

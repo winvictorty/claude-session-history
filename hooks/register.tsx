@@ -144,14 +144,22 @@ async function deleteHandler($: EngineInterface, store: Store, list: Entry[]): P
   toast($, await store.trashSessions(selected))
 }
 
-async function restoreHandler($: EngineInterface, store: Store, item: Trashed): Promise<void> {
-  toast($, await store.restoreTrashed(item))
+function trashKey(item: Trashed): string {
+  return `${item.slug}:${item.id}:${item.deletedAt}`
 }
 
-async function purgeHandler($: EngineInterface, store: Store, item: Trashed): Promise<void> {
-  const name = item.title === '' ? '（无标题）' : item.title
-  if (!(await confirm($, `彻底删除「${name}」？不可恢复。`, '彻底删除'))) return
-  toast($, await store.purgeTrashed(item))
+async function restoreSelectedHandler($: EngineInterface, store: Store, trashed: Trashed[]): Promise<void> {
+  const selected = trashed.filter(item => store.getState().selected[trashKey(item)])
+  if (selected.length === 0) return
+  if (!(await confirm($, `恢复选中的 ${selected.length} 个会话？`, '恢复'))) return
+  toast($, await store.restoreTrasheds(selected))
+}
+
+async function purgeSelectedHandler($: EngineInterface, store: Store, trashed: Trashed[]): Promise<void> {
+  const selected = trashed.filter(item => store.getState().selected[trashKey(item)])
+  if (selected.length === 0) return
+  if (!(await confirm($, `彻底删除选中的 ${selected.length} 个会话？不可恢复。`, '彻底删除'))) return
+  toast($, await store.purgeTrasheds(selected))
 }
 
 export const register: Register = on => {
@@ -208,6 +216,7 @@ export const register: Register = on => {
     const canLoad = canLoadSession(state.capabilities, surface)
     const unavailable = capabilitiesMessage(state.capabilities)
     const selectedCount = state.view === 'list' ? list.filter(entry => state.selected[entry.id]).length : 0
+    const selectedTrashCount = state.view === 'trash' ? state.trashed.filter(item => state.selected[trashKey(item)]).length : 0
 
     return (
       <Box flexDirection="column">
@@ -217,7 +226,7 @@ export const register: Register = on => {
           </Text>
           <Box>
             {state.view === 'list' && (
-              <Button key="select-all" plain dimColor onPress={() => void s.selectAll(list)}>
+              <Button key="select-all" plain dimColor onPress={() => void s.selectAll(list.map(entry => entry.id))}>
                 {list.length > 0 && selectedCount === list.length ? '取消全选' : '全选'}
                 {'  '}
               </Button>
@@ -230,6 +239,22 @@ export const register: Register = on => {
             {state.view === 'list' && (
               <Button key="trash" plain dimColor onPress={() => void s.loadTrash()}>
                 回收站{'  '}
+              </Button>
+            )}
+            {state.view === 'trash' && (
+              <Button key="select-all-trash" plain dimColor onPress={() => void s.selectAll(state.trashed.map(trashKey))}>
+                {state.trashed.length > 0 && selectedTrashCount === state.trashed.length ? '取消全选' : '全选'}
+                {'  '}
+              </Button>
+            )}
+            {state.view === 'trash' && selectedTrashCount > 0 && (
+              <Button key="restore-selected" plain onPress={() => void restoreSelectedHandler($, s, state.trashed)}>
+                恢复({selectedTrashCount}){'  '}
+              </Button>
+            )}
+            {state.view === 'trash' && selectedTrashCount > 0 && (
+              <Button key="purge-selected" plain onPress={() => void purgeSelectedHandler($, s, state.trashed)}>
+                <Text color="red">彻底删除({selectedTrashCount}){'  '}</Text>
               </Button>
             )}
             {state.view === 'trash' && (
@@ -294,29 +319,19 @@ export const register: Register = on => {
         {state.view === 'trash' &&
           state.trashed.map(item => (
             <Box key={`${item.slug}-${item.id}-${item.deletedAt}`} flexDirection="row" justifyContent="space-between">
+              <Button
+                key={`select-trash-${item.slug}-${item.id}-${item.deletedAt}`}
+                plain
+                dimColor
+                onPress={() => void s.toggleSelect(trashKey(item))}
+              >
+                {state.selected[trashKey(item)] ? '☑ ' : '☐ '}
+              </Button>
               <Box flexGrow={1}>
                 <Text wrap="truncate-end" maxLines={1}>
                   {item.title === '' ? '（无标题）' : item.title}
                   <Text dimColor>{`  · ${baseOf(item.cwd)}`}</Text>
                 </Text>
-              </Box>
-              <Box>
-                <Button
-                  key={`restore-${item.slug}-${item.id}`}
-                  plain
-                  dimColor
-                  onPress={() => void restoreHandler($, s, item)}
-                >
-                  恢复{'  '}
-                </Button>
-                <Button
-                  key={`purge-${item.slug}-${item.id}`}
-                  plain
-                  dimColor
-                  onPress={() => void purgeHandler($, s, item)}
-                >
-                  彻底删除
-                </Button>
               </Box>
             </Box>
           ))}
