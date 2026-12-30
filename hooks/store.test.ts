@@ -158,3 +158,59 @@ test('locks a per-item operation against a concurrent duplicate', async () => {
   const r1 = await p1
   expect(r1.status).toBe('done')
 })
+
+test('toggleSelect and selectAll manage the selection set', () => {
+  const fs = new MockFs()
+  const session = new MockSession()
+  const store = makeStore(fs, session)
+  const a: Entry = { id: 'a', title: '', mtimeMs: 0, slug: 'slug', path: '/proj/slug/a.jsonl' }
+  const b: Entry = { id: 'b', title: '', mtimeMs: 0, slug: 'slug', path: '/proj/slug/b.jsonl' }
+
+  store.toggleSelect('a')
+  expect(store.getState().selected.a).toBe(true)
+  store.toggleSelect('a')
+  expect(store.getState().selected.a).toBeUndefined()
+
+  store.selectAll([a, b])
+  expect(store.getState().selected.a).toBe(true)
+  expect(store.getState().selected.b).toBe(true)
+
+  store.selectAll([a, b]) // already all selected → deselect all
+  expect(store.getState().selected.a).toBeUndefined()
+  expect(store.getState().selected.b).toBeUndefined()
+})
+
+test('batch trash deletes selected sessions and skips the current one', async () => {
+  const fs = new MockFs()
+  const session = new MockSession()
+  session.id = 'current'
+  const store = makeStore(fs, session)
+  await store.refresh()
+
+  const a: Entry = { id: 'aaaa', title: '', mtimeMs: 0, slug: 'slug', path: '/proj/slug/aaaa.jsonl' }
+  const b: Entry = { id: 'bbbb', title: '', mtimeMs: 0, slug: 'slug', path: '/proj/slug/bbbb.jsonl' }
+  const current: Entry = { id: 'current', title: '', mtimeMs: 0, slug: 'slug', path: '/proj/slug/current.jsonl' }
+
+  const r = await store.trashSessions([a, b, current])
+
+  expect(r.status).toBe('done')
+  if (r.status !== 'stale') {
+    expect(r.message).toContain('已删除 2 个会话')
+    expect(r.message).toContain('已跳过当前会话')
+  }
+  expect(Object.keys(store.getState().selected).length).toBe(0)
+})
+
+test('batch trash blocks when only the current session is selected', async () => {
+  const fs = new MockFs()
+  const session = new MockSession()
+  session.id = 'current'
+  const store = makeStore(fs, session)
+  await store.refresh()
+
+  const current: Entry = { id: 'current', title: '', mtimeMs: 0, slug: 'slug', path: '/proj/slug/current.jsonl' }
+
+  const r = await store.trashSessions([current])
+
+  expect(r.status).toBe('blocked')
+})

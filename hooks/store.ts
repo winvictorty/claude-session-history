@@ -54,6 +54,7 @@ export type StoreState = {
   lastError: string
   refreshing: boolean
   busy: Record<string, boolean>
+  selected: Record<string, boolean>
 }
 
 export type ActionResult =
@@ -76,6 +77,10 @@ export interface Store {
   refreshCurrentView(): Promise<void>
   openSession(id: string): Promise<ActionResult>
   trashSession(entry: Entry): Promise<ActionResult>
+  toggleSelect(id: string): void
+  selectAll(entries: Entry[]): void
+  clearSelection(): void
+  trashSessions(entries: Entry[]): Promise<ActionResult>
   restoreTrashed(item: Trashed): Promise<ActionResult>
   purgeTrashed(item: Trashed): Promise<ActionResult>
 }
@@ -113,6 +118,7 @@ export function createStore(deps: StoreDeps): Store {
     lastError: '',
     refreshing: false,
     busy: {},
+    selected: {},
   }
 
   let refreshingList = false
@@ -200,6 +206,7 @@ export function createStore(deps: StoreDeps): Store {
           state.lastError = messageOf(error)
         }
       } while (pendingTrash)
+      state.selected = {}
       state.view = 'trash'
     } finally {
       refreshingTrash = false
@@ -272,6 +279,55 @@ export function createStore(deps: StoreDeps): Store {
     })
   }
 
+  function toggleSelect(id: string): void {
+    if (state.selected[id]) delete state.selected[id]
+    else state.selected[id] = true
+    notify()
+  }
+
+  function selectAll(entries: Entry[]): void {
+    const ids = entries.map(entry => entry.id)
+    const allSelected = ids.length > 0 && ids.every(id => state.selected[id])
+    if (allSelected) state.selected = {}
+    else for (const id of ids) state.selected[id] = true
+    notify()
+  }
+
+  function clearSelection(): void {
+    state.selected = {}
+    notify()
+  }
+
+  async function trashSessions(entries: Entry[]): Promise<ActionResult> {
+    return withItemLock('trash:batch', async () => {
+      // The active session is read at delete time, never from a render snapshot.
+      const freshId = await session.getSessionId().catch(() => '')
+      const targets = entries.filter(entry => entry.id !== freshId)
+      const skipped = entries.length - targets.length
+      if (targets.length === 0) {
+        return { status: 'blocked', message: '所选的是当前会话，不能删除' }
+      }
+      if (state.trashRoot === '') return { status: 'blocked', message: '找不到回收站位置' }
+
+      let done = 0
+      let failed = 0
+      for (const entry of targets) {
+        const result = await trashEntry(adapter, entry, state.trashRoot)
+        if (result.status === 'completed' || result.status === 'partial') done++
+        else failed++
+      }
+
+      state.selected = {}
+      await refresh()
+      notify()
+
+      let message = `已删除 ${done} 个会话`
+      if (failed > 0) message += `，${failed} 个失败`
+      if (skipped > 0) message += '，已跳过当前会话'
+      return { status: 'done', message }
+    })
+  }
+
   async function restoreTrashed(item: Trashed): Promise<ActionResult> {
     return withItemLock(`restore:${item.slug}:${item.id}`, async () => {
       const result = await restoreEntry(adapter, item, state.projectsRoot, state.trashRoot)
@@ -296,6 +352,10 @@ export function createStore(deps: StoreDeps): Store {
     refreshCurrentView,
     openSession,
     trashSession,
+    toggleSelect,
+    selectAll,
+    clearSelection,
+    trashSessions,
     restoreTrashed,
     purgeTrashed,
   }

@@ -138,6 +138,13 @@ async function trashHandler($: EngineInterface, store: Store, entry: Entry): Pro
   toast($, await store.trashSession(entry))
 }
 
+async function trashSelectedHandler($: EngineInterface, store: Store, list: Entry[]): Promise<void> {
+  const selected = list.filter(entry => store.getState().selected[entry.id])
+  if (selected.length === 0) return
+  if (!(await confirm($, `删除选中的 ${selected.length} 个会话？移到回收站，可恢复。`, '删除'))) return
+  toast($, await store.trashSessions(selected))
+}
+
 async function restoreHandler($: EngineInterface, store: Store, item: Trashed): Promise<void> {
   toast($, await store.restoreTrashed(item))
 }
@@ -201,6 +208,7 @@ export const register: Register = on => {
     const surface = e.surface ?? 'terminal'
     const canLoad = canLoadSession(state.capabilities, surface)
     const unavailable = capabilitiesMessage(state.capabilities)
+    const selectedCount = state.view === 'list' ? list.filter(entry => state.selected[entry.id]).length : 0
 
     return (
       <Box flexDirection="column">
@@ -209,6 +217,21 @@ export const register: Register = on => {
             {title} <Text dimColor>{state.view === 'trash' ? state.trashed.length : list.length}</Text>
           </Text>
           <Box>
+            {state.view === 'list' && (
+              <Button key="select-all" plain dimColor onPress={() => void s.selectAll(list)}>
+                {list.length > 0 && selectedCount === list.length ? '取消全选' : '全选'}
+                {'  '}
+              </Button>
+            )}
+            {state.view === 'list' && selectedCount > 0 && (
+              <Button
+                key="trash-selected"
+                plain
+                onPress={() => void trashSelectedHandler($, s, list)}
+              >
+                <Text color="red">删除所选({selectedCount}){'  '}</Text>
+              </Button>
+            )}
             {state.view === 'list' && (
               <Button key="trash" plain dimColor onPress={() => void s.loadTrash()}>
                 回收站{'  '}
@@ -236,6 +259,14 @@ export const register: Register = on => {
             const isCurrent = entry.id === state.currentId
             return (
               <Box key={entry.id} flexDirection="row" justifyContent="space-between">
+                <Button
+                  key={`select-${entry.id}`}
+                  plain
+                  dimColor
+                  onPress={() => void s.toggleSelect(entry.id)}
+                >
+                  {state.selected[entry.id] ? '☑ ' : '☐ '}
+                </Button>
                 <Box flexGrow={1}>
                   {canLoad ? (
                     <Button
