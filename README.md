@@ -17,7 +17,7 @@ A Claude Code plugin that keeps your project's past conversations one click away
 ## Install
 
 ```
-/plugin install session-history --marketplace wbchen/claude-session-history
+/plugin install session-history --marketplace winvictorty/claude-session-history
 ```
 
 Type it at the prompt of a Claude Code 2.1.275 or later session, answer `y` to add the marketplace, then pick a scope. Restart the session if the pane does not appear.
