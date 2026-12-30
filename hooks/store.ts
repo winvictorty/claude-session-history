@@ -15,6 +15,20 @@ import {
   type FsAdapter,
 } from './repository'
 
+export type SessionInfo = {
+  transcriptPath: string
+  platform: string
+  isHosted: boolean
+  isWorkspaceRemote: boolean
+}
+
+export type SessionCapabilities = {
+  platform: string
+  isHosted: boolean
+  isWorkspaceRemote: boolean
+  hasLocalTranscript: boolean
+}
+
 /**
  * The session seam the store drives through. Task 4 builds the real adapter;
  * tests substitute a mock. `loadSession` resolves to the engine's
@@ -22,7 +36,7 @@ import {
  */
 export interface SessionAdapter {
   getSessionId(): Promise<string>
-  getSessionInfo(): Promise<{ transcriptPath: string }>
+  getSessionInfo(): Promise<SessionInfo>
   getModel(): Promise<string>
   loadSession(id: string): Promise<{ skip?: string; id?: string }>
   restoreModel(model: string): Promise<void>
@@ -35,6 +49,7 @@ export type StoreState = {
   currentId: string
   projectsRoot: string
   trashRoot: string
+  capabilities: SessionCapabilities
   switchingTo: string
   lastError: string
   refreshing: boolean
@@ -74,6 +89,15 @@ function pinCurrent(list: Entry[], id: string): Entry[] {
   return current === undefined ? list : [current, ...list.filter(entry => entry.id !== id)]
 }
 
+export function detectCapabilities(info: SessionInfo): SessionCapabilities {
+  return {
+    platform: info.platform,
+    isHosted: info.isHosted,
+    isWorkspaceRemote: info.isWorkspaceRemote,
+    hasLocalTranscript: info.transcriptPath !== '',
+  }
+}
+
 export function createStore(deps: StoreDeps): Store {
   const { adapter, session } = deps
 
@@ -84,6 +108,7 @@ export function createStore(deps: StoreDeps): Store {
     currentId: '',
     projectsRoot: '',
     trashRoot: '',
+    capabilities: { platform: '', isHosted: false, isWorkspaceRemote: false, hasLocalTranscript: false },
     switchingTo: '',
     lastError: '',
     refreshing: false,
@@ -101,11 +126,11 @@ export function createStore(deps: StoreDeps): Store {
     deps.notify()
   }
 
-  async function computeRoots(): Promise<void> {
-    const { transcriptPath } = await session.getSessionInfo()
+  async function computeRoots(info: SessionInfo): Promise<void> {
+    state.capabilities = detectCapabilities(info)
     // No guessed fallback for the project root: without a local transcript the
     // list is simply unavailable (a hosted/remote session has none).
-    state.projectsRoot = transcriptPath === '' ? '' : folderOf(folderOf(transcriptPath))
+    state.projectsRoot = info.transcriptPath === '' ? '' : folderOf(folderOf(info.transcriptPath))
     if (state.projectsRoot !== '') {
       state.trashRoot = join(folderOf(state.projectsRoot), 'session-history-trash')
     } else {
@@ -116,14 +141,14 @@ export function createStore(deps: StoreDeps): Store {
   }
 
   async function doRefreshList(): Promise<void> {
-    const { transcriptPath } = await session.getSessionInfo()
+    const info = await session.getSessionInfo()
     state.currentId = await session.getSessionId()
-    await computeRoots()
-    if (transcriptPath === '') {
+    await computeRoots(info)
+    if (info.transcriptPath === '') {
       state.entries = []
     } else {
       state.entries = pinCurrent(
-        await readProject(adapter, folderOf(transcriptPath), baseOf(folderOf(transcriptPath))),
+        await readProject(adapter, folderOf(info.transcriptPath), baseOf(folderOf(info.transcriptPath))),
         state.currentId,
       )
     }
@@ -131,7 +156,8 @@ export function createStore(deps: StoreDeps): Store {
   }
 
   async function doRefreshTrash(): Promise<void> {
-    await computeRoots()
+    const info = await session.getSessionInfo()
+    await computeRoots(info)
     state.trashed = await readTrash(adapter, state.trashRoot)
     state.lastError = ''
   }

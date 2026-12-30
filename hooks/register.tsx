@@ -1,15 +1,12 @@
 import type { EngineInterface, Register } from 'claude-code'
 import { baseOf, type Entry, type Trashed } from './domain'
 import { type FsAdapter } from './repository'
-import { createStore, type ActionResult, type SessionAdapter, type Store } from './store'
+import { canLoadSession, capabilitiesMessage, createSessionAdapter } from './session-adapter'
+import { createStore, type ActionResult, type Store } from './store'
 
 const PANE = 'session-history'
 const COMMAND = 'session-history'
 const REFRESH_MS = 20_000
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 /**
  * Binds the repository's narrow filesystem surface to the engine. `$.fs`
@@ -58,32 +55,12 @@ function getStore($: EngineInterface): Store {
   if (store === undefined) {
     store = createStore({
       adapter: makeFsAdapter($),
-      session: makeSessionAdapter($),
+      session: createSessionAdapter($),
       home: () => $.env.get('HOME').catch(() => undefined),
       notify: () => $.ui.invalidate('ui.render'),
     })
   }
   return store
-}
-
-function makeSessionAdapter($: EngineInterface): SessionAdapter {
-  return {
-    getSessionId: () => $.session.id(),
-    getSessionInfo: async () => ({ transcriptPath: (await $.session.info()).transcriptPath }),
-    getModel: () => $.session.model(),
-    loadSession: id => $.session.load({ id }),
-    restoreModel: async model => {
-      if (model === '') return
-      try {
-        if ((await $.session.model()) === model) return
-      } catch {}
-      try {
-        await $.command.run({ command: 'model', args: model })
-      } catch (error) {
-        $.ui.toast(`会话已切换，但模型没能切回 ${model}：${messageOf(error)}`)
-      }
-    },
-  }
 }
 
 async function confirm($: EngineInterface, question: string, yes: string): Promise<boolean> {
@@ -166,6 +143,9 @@ export const register: Register = on => {
     const state = s.getState()
     const list = state.view === 'trash' ? [] : state.entries
     const title = state.view === 'trash' ? '回收站' : '历史对话'
+    const surface = e.surface ?? 'terminal'
+    const canLoad = canLoadSession(state.capabilities, surface)
+    const unavailable = capabilitiesMessage(state.capabilities)
 
     return (
       <Box flexDirection="column">
@@ -190,7 +170,10 @@ export const register: Register = on => {
           </Box>
         </Box>
         {state.lastError !== '' && <Text color="red">{state.lastError}</Text>}
-        {state.view === 'list' && list.length === 0 && (
+        {state.view === 'list' && unavailable !== undefined && (
+          <Text dimColor>{unavailable}</Text>
+        )}
+        {state.view === 'list' && unavailable === undefined && list.length === 0 && (
           <Text dimColor>{state.refreshing ? '读取中…' : '暂无历史会话'}</Text>
         )}
         {state.view === 'list' &&
@@ -199,22 +182,29 @@ export const register: Register = on => {
             return (
               <Box key={entry.id} flexDirection="row" justifyContent="space-between">
                 <Box flexGrow={1}>
-                  <Button
-                    key={`open-${entry.id}`}
-                    plain
-                    onPress={() => void openHandler($, s, entry.id)}
-                  >
-                    <Text
-                      color={isCurrent ? 'claude' : undefined}
-                      weight={isCurrent ? 'semibold' : undefined}
-                      wrap="truncate-end"
-                      maxLines={1}
+                  {canLoad ? (
+                    <Button
+                      key={`open-${entry.id}`}
+                      plain
+                      onPress={() => void openHandler($, s, entry.id)}
                     >
+                      <Text
+                        color={isCurrent ? 'claude' : undefined}
+                        weight={isCurrent ? 'semibold' : undefined}
+                        wrap="truncate-end"
+                        maxLines={1}
+                      >
+                        {isCurrent ? '▸ ' : '  '}
+                        {entry.title === '' ? '（无标题）' : entry.title}
+                        {entry.id === state.switchingTo ? '  切换中…' : ''}
+                      </Text>
+                    </Button>
+                  ) : (
+                    <Text dimColor wrap="truncate-end" maxLines={1}>
                       {isCurrent ? '▸ ' : '  '}
                       {entry.title === '' ? '（无标题）' : entry.title}
-                      {entry.id === state.switchingTo ? '  切换中…' : ''}
                     </Text>
-                  </Button>
+                  )}
                 </Box>
                 <Button
                   key={`trash-${entry.id}`}

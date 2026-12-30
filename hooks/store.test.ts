@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { createStore, type SessionAdapter } from './store'
+import { createStore, type SessionAdapter, type SessionInfo } from './store'
 import { type FsAdapter, type FsEntry } from './repository'
 import { type Entry } from './domain'
 
@@ -49,8 +49,13 @@ class MockSession implements SessionAdapter {
   async getSessionId(): Promise<string> {
     return this.id
   }
-  async getSessionInfo(): Promise<{ transcriptPath: string }> {
-    return { transcriptPath: this.transcriptPath }
+  async getSessionInfo(): Promise<SessionInfo> {
+    return {
+      transcriptPath: this.transcriptPath,
+      platform: 'macos',
+      isHosted: false,
+      isWorkspaceRemote: false,
+    }
   }
   async getModel(): Promise<string> {
     return this.model
