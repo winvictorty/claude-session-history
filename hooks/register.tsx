@@ -132,16 +132,15 @@ async function openHandler($: EngineInterface, store: Store, id: string): Promis
   toast($, result)
 }
 
-async function trashHandler($: EngineInterface, store: Store, entry: Entry): Promise<void> {
-  const name = entry.title === '' ? '（无标题）' : entry.title
-  if (!(await confirm($, `删除「${name}」？移到回收站，可恢复。`, '删除'))) return
-  toast($, await store.trashSession(entry))
-}
-
-async function trashSelectedHandler($: EngineInterface, store: Store, list: Entry[]): Promise<void> {
+async function deleteHandler($: EngineInterface, store: Store, list: Entry[]): Promise<void> {
   const selected = list.filter(entry => store.getState().selected[entry.id])
   if (selected.length === 0) return
-  if (!(await confirm($, `删除选中的 ${selected.length} 个会话？移到回收站，可恢复。`, '删除'))) return
+  const first = selected[0]
+  const target =
+    selected.length === 1 && first !== undefined
+      ? `「${first.title === '' ? '（无标题）' : first.title}」`
+      : `选中的 ${selected.length} 个会话`
+  if (!(await confirm($, `删除${target}？移到回收站，可恢复。`, '删除'))) return
   toast($, await store.trashSessions(selected))
 }
 
@@ -224,12 +223,8 @@ export const register: Register = on => {
               </Button>
             )}
             {state.view === 'list' && selectedCount > 0 && (
-              <Button
-                key="trash-selected"
-                plain
-                onPress={() => void trashSelectedHandler($, s, list)}
-              >
-                <Text color="red">删除所选({selectedCount}){'  '}</Text>
+              <Button key="delete" plain onPress={() => void deleteHandler($, s, list)}>
+                <Text color="red">删除({selectedCount}){'  '}</Text>
               </Button>
             )}
             {state.view === 'list' && (
@@ -292,14 +287,6 @@ export const register: Register = on => {
                     </Text>
                   )}
                 </Box>
-                <Button
-                  key={`trash-${entry.id}`}
-                  plain
-                  dimColor
-                  onPress={() => void trashHandler($, s, entry)}
-                >
-                  ×
-                </Button>
               </Box>
             )
           })}
